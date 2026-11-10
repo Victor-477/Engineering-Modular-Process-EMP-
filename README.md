@@ -2,8 +2,9 @@
 
 ERP modular para gestão de linha de produção, escrito **somente em Cryo** e
 compilado para **executáveis nativos do Windows** (`emp.exe`, `landing.exe`,
-`qualidade.exe`, `compras.exe`, ~100% C-AOT via MinGW GCC, sem Python, Go ou VM
-em tempo de execução).
+`qualidade.exe`, `compras.exe`; C-AOT via MinGW GCC ou, sem compilador C, bytecode
+anexado à VM Go com `cryoc bundle`; nos dois casos sem Python, Go ou C em tempo de
+execução).
 
 Documentação técnica:
 - **[Landing Page & Terminal de Prompt](docs/LANDING_PAGE_E_PROMPT.md)** — Servidor web e console cognitivo (:8088)
@@ -84,18 +85,25 @@ Mais detalhes em **[`docs/LANDING_PAGE_E_PROMPT.md`](docs/LANDING_PAGE_E_PROMPT.
 ## Compilar
 
 O toolchain Cryo é procurado na pasta acima deste repositório (ou em `CRYO_HOME`).
-Precisa de Python 3 e do MinGW gcc em `C:\MinGW\bin`.
+Precisa de Python 3. O compilador C é opcional:
+
+- **com gcc** (MinGW em `C:\MinGW\bin` ou no `PATH`): `.cryo → .pyro → C → gcc → .exe`;
+- **sem gcc**: `.cryo → .pyro`, e `cryoc bundle` anexa o bytecode à VM Go
+  (`Pyro\vm\pyrovm_go.exe`, gerada uma vez com `go build`). Cada `.exe` fica com ~10 MB,
+  quase tudo VM.
 
 ```powershell
 powershell -ExecutionPolicy Bypass -File build.ps1
 ```
 
-O script roda a suíte de testes (101 unitários + testes de integração da landing page) e compila os binários nativos:
-- `build\emp.exe` (~5.1 MB) — Núcleo do ERP, API REST e Painel Web
-- `build\landing.exe` (~422 KB) — Servidor Web e Console de Prompt Cognitivo
-- `build\qualidade.exe` (~297 KB) — Plugin externo de Não Conformidades
-- `build\compras.exe` (~382 KB) — Plugin externo de Compras
+O script escolhe a rota sozinho, roda a suíte de testes (unitários + testes de integração da landing page) e gera:
+- `build\emp.exe` — Núcleo do ERP, API REST e Painel Web
+- `build\landing.exe` — Servidor Web e Console de Prompt Cognitivo
+- `build\qualidade.exe` — Plugin externo de Não Conformidades
+- `build\compras.exe` — Plugin externo de Compras
 - `build\landing.html` (~34 KB) — Página estática gerada automaticamente
+
+Tamanhos: pela rota C-AOT, ~5,1 MB o núcleo e 300–420 KB os demais; pela rota bundle, ~10,4 MB cada.
 
 ---
 

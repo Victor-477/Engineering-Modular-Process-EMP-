@@ -6,6 +6,7 @@
 import "../src/nucleo/eventos.cryo"  as ev;
 import "../src/nucleo/contrato.cryo" as k;
 import "../src/nucleo/plugins.cryo"  as plugins;
+import "../src/nucleo/auditoria.cryo" as audit;
 
 test fn assinatura_por_padrao() ={
     assert(ev::casa("op.liberada", "op.liberada"), "exato casa");
@@ -53,4 +54,22 @@ ok");
     plugins::RespostaPlugin c = plugins::ler_resposta("qualidade", "abc
 corpo");
     assert(c.resposta.status == 0, "cabeçalho sem | -> malformada");
+}
+
+// Auditoria: cada linha está no disco logo após registrar (nada fica só
+// na memória para se perder ao matar o processo) e o segmento fecha no limite.
+test fn auditoria_grava_cada_linha_e_fecha_segmento() ={
+    string dir = "build/teste_auditoria_" + to_string(now_ms());
+    if (!is_dir("build")) { make_dir("build"); }
+    audit::abrir(dir, 3);
+    audit::registrar("ana", "a1", "x");
+    string[] arqs = list_dir(dir);
+    assert(len(arqs) == 1, "um segmento depois da primeira linha");
+    assert(contains(read_file(dir + "/" + arqs[0]), "\tana\ta1\tx"), "linha já gravada");
+    audit::registrar("ana", "a2", "");
+    audit::registrar("ana", "a3", "");
+    assert(len(list_dir(dir)) == 1, "três linhas no mesmo segmento");
+    assert(len(split(trim(read_file(dir + "/" + arqs[0])), "\n")) == 3, "segmento com três linhas");
+    audit::registrar("rui", "a4", "");
+    assert(len(list_dir(dir)) == 2, "quarta linha abre outro segmento");
 }

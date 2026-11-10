@@ -20,6 +20,8 @@
 //    compras.pedido_cancelado
 //  O estoque usa os três para saber o que está "em compra" e descontar
 //  das sugestões de reposição COMPRAR.
+//  Assina estoque.compra_item_rejeitado e anota no pedido (campo
+//  `rejeitados`) os itens que o estoque recusou no recebimento.
 //
 //  Por que eventos e não uma chamada HTTP ao EMP: o servidor do EMP
 //  atende uma requisição por vez e está esperando ESTE /req; chamar
@@ -49,9 +51,31 @@ fn _resp_ev(int status, string tipo, string dados, string corpo) -> string ={
     return to_string(status) + "|application/json\n@evento " + tipo + "|" + dados + "\n" + corpo;
 }
 
-fn _dados_pedido(string id, map<string,string> ped) -> string ={
-    return "pedido=" + id + "&fornecedor=" + url_encode(ped["fornecedor"])
-        + "&itens=" + url_encode(ped["itens"]);
+// Pedido de compra. `rejeitados` lista, depois do recebimento, os itens
+// que o estoque do EMP recusou ("PRODUTO:qtd (motivo); ...").
+struct PedidoCompra {
+    int id; string fornecedor; string itens; string status;
+    int criado_em; int entrega_prevista; int recebido_em;
+    string usuario; string observacao; string rejeitados;
+}
+
+// Pedidos gravados antes de `rejeitados` existir não têm o campo.
+fn _ler_pedido(string sid) -> PedidoCompra ={
+    PedidoCompra p = json_decode(_pedidos[sid]) as PedidoCompra;
+    if (!has(p, "rejeitados")) { p.rejeitados = ""; }
+    return p;
+}
+
+fn _gravar_pedido(PedidoCompra p) -> string ={
+    string json_ped = json_encode(p);
+    _pedidos[to_string(p.id)] = json_ped;
+    db::salvar(_dir, "pedidos", _pedidos);
+    return json_ped;
+}
+
+fn _dados_pedido(PedidoCompra p) -> string ={
+    return "pedido=" + to_string(p.id) + "&fornecedor=" + url_encode(p.fornecedor)
+        + "&itens=" + url_encode(p.itens);
 }
 
 // ── rotas do plugin (/req) ────────────────────────────────
@@ -87,47 +111,38 @@ fn _criar_pedido(map<string,string> f, string usuario) -> string ={
     int prazo_dias = form::inteiro(f, "prazo_dias", 5);
     int entrega_prevista = agora + (prazo_dias * 86400000);
 
-    string json_ped = "{\"id\":" + to_string(id)
-        + ",\"fornecedor\":" + json_encode(forn)
-        + ",\"itens\":" + json_encode(itens)
-        + ",\"status\":\"ABERTO\""
-        + ",\"criado_em\":" + to_string(agora)
-        + ",\"entrega_prevista\":" + to_string(entrega_prevista)
-        + ",\"recebido_em\":0"
-        + ",\"usuario\":" + json_encode(usuario)
-        + ",\"observacao\":" + json_encode(form::campo(f, "observacao")) + "}";
-
-    _pedidos[to_string(id)] = json_ped;
-    db::salvar(_dir, "pedidos", _pedidos);
-    return _resp_ev(201, "compras.pedido_criado", "pedido=" + to_string(id)
-        + "&fornecedor=" + url_encode(forn) + "&itens=" + url_encode(itens)
+    PedidoCompra p = PedidoCompra {
+        id: id, fornecedor: forn, itens: itens, status: "ABERTO",
+        criado_em: agora, entrega_prevista: entrega_prevista, recebido_em: 0,
+        usuario: usuario, observacao: form::campo(f, "observacao"), rejeitados: ""
+    };
+    string json_ped = _gravar_pedido(p);
+    return _resp_ev(201, "compras.pedido_criado", _dados_pedido(p)
         + "&entrega_prevista=" + to_string(entrega_prevista), json_ped);
 }
 
 fn _receber_pedido(int id) -> string ={
     string sid = to_string(id);
     if (!has(_pedidos, sid)) { return _resp(404, "{\"erro\":\"pedido de compra não encontrado\"}"); }
-    map<string,string> ped = json_decode(_pedidos[sid]) as map<string,string>;
-    if (ped["status"] == "RECEBIDO") { return _resp(409, "{\"erro\":\"pedido já foi recebido\"}"); }
-    if (ped["status"] == "CANCELADO") { return _resp(409, "{\"erro\":\"pedido está cancelado\"}"); }
+    PedidoCompra p = _ler_pedido(sid);
+    if (p.status == "RECEBIDO") { return _resp(409, "{\"erro\":\"pedido já foi recebido\"}"); }
+    if (p.status == "CANCELADO") { return _resp(409, "{\"erro\":\"pedido está cancelado\"}"); }
 
     // A entrada no estoque é do módulo de estoque do EMP, pelo evento.
-    ped["status"] = "RECEBIDO";
-    ped["recebido_em"] = to_string(now_ms());
-    _pedidos[sid] = json_encode(ped);
-    db::salvar(_dir, "pedidos", _pedidos);
-    return _resp_ev(200, "compras.pedido_recebido", _dados_pedido(sid, ped), _pedidos[sid]);
+    p.status = "RECEBIDO";
+    p.recebido_em = now_ms();
+    string json_ped = _gravar_pedido(p);
+    return _resp_ev(200, "compras.pedido_recebido", _dados_pedido(p), json_ped);
 }
 
 fn _cancelar_pedido(int id) -> string ={
     string sid = to_string(id);
     if (!has(_pedidos, sid)) { return _resp(404, "{\"erro\":\"pedido de compra não encontrado\"}"); }
-    map<string,string> ped = json_decode(_pedidos[sid]) as map<string,string>;
-    if (ped["status"] == "RECEBIDO") { return _resp(409, "{\"erro\":\"pedido já recebido não pode ser cancelado\"}"); }
-    ped["status"] = "CANCELADO";
-    _pedidos[sid] = json_encode(ped);
-    db::salvar(_dir, "pedidos", _pedidos);
-    return _resp_ev(200, "compras.pedido_cancelado", _dados_pedido(sid, ped), _pedidos[sid]);
+    PedidoCompra p = _ler_pedido(sid);
+    if (p.status == "RECEBIDO") { return _resp(409, "{\"erro\":\"pedido já recebido não pode ser cancelado\"}"); }
+    p.status = "CANCELADO";
+    string json_ped = _gravar_pedido(p);
+    return _resp_ev(200, "compras.pedido_cancelado", _dados_pedido(p), json_ped);
 }
 
 fn _req(map<string,string> r) -> string ={
@@ -192,6 +207,19 @@ fn _evento(map<string,string> e) -> string ={
             + ",\"motivo\":" + json_encode(tipo)
             + ",\"ts\":" + to_string(now_ms()) + "}";
         db::salvar(_dir, "sugestoes", _sugestoes);
+    }
+
+    // O estoque recusou um item recebido (produto inexistente ou fração
+    // em unidade contável): fica registrado no pedido, que segue RECEBIDO.
+    if (tipo == "estoque.compra_item_rejeitado") {
+        string sid = form::campo(d, "pedido");
+        if (has(_pedidos, sid)) {
+            PedidoCompra p = _ler_pedido(sid);
+            string item = form::campo(d, "produto") + ":" + form::campo(d, "quantidade")
+                + " (" + form::campo(d, "motivo") + ")";
+            p.rejeitados = len(p.rejeitados) == 0 ? item : p.rejeitados + "; " + item;
+            _gravar_pedido(p);
+        }
     }
     return "ok";
 }

@@ -21,7 +21,7 @@ Requisitos que orientaram a arquitetura:
 | # | Requisito | Como é atendido |
 |---|---|---|
 | R1 | Só Cryo | Núcleo, módulos, plugin e até a página do painel são `.cryo` |
-| R2 | Executável Windows | `.cryo → .pyro → C (AOT) → gcc → .exe`, sem Python/Go/VM em runtime |
+| R2 | Executável Windows | `.cryo → .pyro → C (AOT) → gcc → .exe`; sem gcc, `.pyro` anexado à VM Go (`cryoc bundle`) → `.exe`. Nos dois casos, sem Python/Go/C em runtime |
 | R3 | Modular | Contrato de módulo + registro dinâmico + barramento de eventos (§3) |
 | R4 | Novos módulos sem "grandes atualizações" | Módulo interno = 1 arquivo novo + 2 linhas no catálogo; plugin externo = 1 `.exe` + 1 manifesto, **sem recompilar** (§9) |
 | R5 | Servidor | API HTTP + painel web, configurado por variáveis de ambiente |
@@ -357,7 +357,7 @@ C:\EMP\
 | Autenticação | `Authorization: Bearer <token>`; `ERP_TOKENS="tok:usuario:perfil,..."` | Tokens em texto puro; sem hash (L-04) |
 | Autorização | Leitura: autenticado. Escrita: perfil ∈ `perfis_escrita` do módulo | Granularidade por módulo, não por rota |
 | Modo dev | Sem `ERP_TOKENS` → tudo liberado como `dev:admin`, com aviso no console | Nunca usar em produção |
-| Auditoria | Toda escrita bem-sucedida: ms, usuário, método+rota, query | Buffer em memória perdido se o processo morrer (L-08) |
+| Auditoria | Toda escrita bem-sucedida: ms, usuário, método+rota, query | Cada linha vai ao disco na hora (segmento de até 20 linhas regravado); matar o processo não perde nada já registrado |
 | Transporte | HTTP puro | Sem TLS no servidor nativo: usar proxy reverso HTTPS (L-04) |
 | Entrada | form-urlencoded validado; números validados por `form::eh_numero` | `json_decode` aborta a VM (L-05) — não usado em entrada externa |
 | Plugins | Só via HTTP local; manifesto chave=valor; prefixo obrigatório `/api/` | Plugin roda com os mesmos privilégios do usuário do serviço |
@@ -372,9 +372,11 @@ powershell -ExecutionPolicy Bypass -File build.ps1
 ```
 
 O script roda os testes do núcleo na VM e gera `build\emp.exe` (~770 KB) e um
-`.exe` por pasta em `plugins_src\`. Requisitos **de build**: Python 3, MinGW gcc
-(`C:\MinGW\bin`) e o toolchain Cryo (por padrão a pasta acima deste
-repositório; ou `CRYO_HOME`). Requisitos **de execução**: nenhum além do Windows.
+`.exe` por pasta em `plugins_src\`. Requisitos **de build**: Python 3 e o
+toolchain Cryo (por padrão a pasta acima deste repositório; ou `CRYO_HOME`). Com
+MinGW gcc os `.exe` saem por AOT C; sem ele, o script usa `cryoc bundle` (VM Go
+com o bytecode anexado, ~10 MB por `.exe`; precisa de `Pyro\vm\pyrovm_go.exe`).
+Requisitos **de execução**: nenhum além do Windows.
 Plugins em `http://` são chamados por socket nativo; só `https://` usaria o
 `curl.exe` do Windows.
 
@@ -424,12 +426,12 @@ Legenda — **Verificado**: reproduzido durante a construção deste esqueleto.
 |---|---|---|---|---|---|
 | **L-01** | ✅ *Corrigido em `Cryo` af8eb26 (otimizador e inliner) e `Burnout` 8cf4104 (testes pyro/go/node); reprodução original conferida no EMP. As funções-ponte `_chamar_*` do registro continuam válidas, só deixaram de ser obrigatórias.* Original: o otimizador AST **apaga** uma variável local do tipo função cujo único uso é uma chamada (`fn(T)->R h = m.f; h(x);`) — gera código que referencia `h` inexistente | Verificado (pyro e node; some com `--no-opt`). Causa: `_read_counts` em `Cryo/optimize.py` conta só `Identifier`, não o nome de um `Call` | Despacho dinâmico de módulos — o coração da arquitetura — quebra em silêncio. `pyro build` não tem `--no-opt` | Chamar sempre via **parâmetro** (`_chamar_rotear(f, r)`) | **Crítica** |
 | **L-02** | Sem banco de dados, índices, transações, travas de arquivo | Código (tabela de natives) | Regravação O(n) por escrita; saldo e histórico podem divergir se a 2ª gravação falhar; duas instâncias corrompem dados | JSON por coleção + `write_file_atomic` | **Crítica** para escala |
-| **L-03** | Sem *append* em arquivo | Código | Log/auditoria exige regravar tudo | Cada descarga cria um arquivo novo e imutável | Média |
+| **L-03** | Sem *append* em arquivo | Código | Log/auditoria exige regravar tudo | Segmentos de até N linhas: o atual é regravado a cada linha, os fechados nunca mais mudam | Média |
 | **L-04** | Sem hash (SHA-256/bcrypt), HMAC, aleatório criptográfico, comparação em tempo constante; servidor sem TLS | Código | Tokens/senhas em texto puro; sessão não assinável; tráfego em claro na rede da fábrica | Tokens fixos em variável de ambiente; proxy HTTPS externo | **Crítica** |
 | **L-05** | 🟡 *2026-10-28: `json_valid(s)` (Cryo, desaçucarado no parser como `parse_int`) diz se `json_decode(s)` é seguro, sem abortar, em todos os backends; conferido contra o `encoding/json` do Go (o motor mais estrito) com 400 documentos mutados: 0 aprovados que o Go recusa. Exemplo em `Cryo/examples/example_json_valid.cryo`. Continuam: `json_decode` ainda aborta se chamado sem a guarda; `as T` ainda não valida tipos; o decodificador do **runtime C** é permissivo (aceita JSON inválido e não trata `\u`, `\b`, `\f`) — diverge do Go, não corrigido porque não há compilador C nesta máquina para verificar.* 🟡 *`to_int`/`to_number` têm o mesmo defeito (abortam em texto inválido, sem captura); `parse_int`/`parse_number` (Cryo ad3c869) devolvem opcional e o EMP v0.2 passou a usá-los em toda entrada externa.* Original: `json_decode` em texto inválido **aborta a VM e o `try/catch` não captura**; `as T` **não valida** (campo ausente vira `null`, `"codigo":5` entra como int em campo `string`) | Verificado | Um POST malformado derrubaria o servidor inteiro; dados de tipo errado persistidos em silêncio | Entrada externa só em form-urlencoded; JSON só para dados que o próprio ERP gravou | **Crítica** |
 | **L-06** | Sem carregamento dinâmico de código (carregar `.pyro`/DLL em runtime) | Código | Módulo interno exige recompilar o núcleo | Plugins como processos HTTP | Alta |
-| **L-07** | **Sem atribuição a campo de struct** (`op.status = "X"` é erro de sintaxe) | Verificado | Toda mudança de estado reconstrói a struct campo a campo; esquecer um campo zera o dado | Funções `_com(...)` que reconstroem a struct num só lugar | Alta |
-| **L-08** | ⬜ *2026-10-28: não verificado de novo — só aparece no `.exe` (AOT C), e esta máquina ficou sem compilador C (o `C:\MinGW` foi removido).* Sem tratamento de sinais / desligamento gracioso / timers; `print` de um `.exe` redirecionado é **bufferizado e perdido** ao matar o processo | Verificado (log vazio após `Stop-Process`) | Serviço sem log observável; buffer de auditoria perdido ao parar o serviço | Buffer pequeno de auditoria; nenhum para o log | Alta |
+| **L-07** | ✅ *Corrigido no toolchain (Cryo 3fed190, Burnout 24d7f54); conferido em 2026-11-07: `o.status = "LIBERADA"` e `o.qtd = o.qtd + 5` dão o mesmo resultado em pyro, go e node. O EMP **mantém** as funções `_com(...)` de propósito: structs têm semântica de referência (documentada; `b = a; b.s = "X"` muda `a` também, igual em pyro, go e node), e `_com` cria um valor novo sem mexer na OP/etapa que o chamador ainda guarda.* **Sem atribuição a campo de struct** (`op.status = "X"` é erro de sintaxe) | Verificado | Toda mudança de estado reconstrói a struct campo a campo; esquecer um campo zera o dado | Funções `_com(...)` que reconstroem a struct num só lugar | Alta |
+| **L-08** | 🟡 *2026-11-07: no `.exe` empacotado (`cryoc bundle`, VM Go) o log não se perde: processo morto com `Stop-Process` depois do primeiro `print` e a linha estava no arquivo. O `.exe` AOT C não foi conferido de novo (sem compilador C nesta máquina). Continuam faltando sinais, desligamento gracioso e timers. A auditoria do EMP deixou de depender disso: cada linha é gravada na hora (conferido: 5 linhas no disco após matar o `emp.exe`).* Sem tratamento de sinais / desligamento gracioso / timers; `print` de um `.exe` redirecionado é **bufferizado e perdido** ao matar o processo | Verificado (log vazio após `Stop-Process`) | Serviço sem log observável; buffer de auditoria perdido ao parar o serviço | Buffer pequeno de auditoria; nenhum para o log | Alta |
 | **L-09** | 🟡 *Parcial — timeout e limites corrigidos em `Pyro` 2274a72: a requisição precisa chegar inteira em `PYRO_HTTP_TIMEOUT_MS` (padrão 10 s), cabeçalhos até 64 KB, corpo até 64 MB. Reconferido no `emp.exe`: uma conexão ociosa custa o prazo configurado (2 s com `PYRO_HTTP_TIMEOUT_MS=2000`) em vez de travar para sempre. Continuam: servidor sequencial e sem cabeçalhos de resposta.* Original: servidor HTTP **sequencial**, sem *timeout* de leitura, buffer de requisição de 64 KB, path/query truncados em 2048 bytes, sem cabeçalhos de resposta além de `Content-Type` (sem CORS, cookies, `Cache-Control`, `Content-Disposition`) | Código (`http_read_request`, `pyro_runtime.c`) + verificado (plugin parado custa ~2 s **a todas** as requisições) | Um cliente que conecta e não envia nada **congela a fábrica inteira**; uploads > 64 KB truncados; sem download de relatórios com nome | Disjuntor nos plugins; nenhum para clientes lentos | **Crítica** |
 | **L-10** | Sem fila/mensageria durável | Projeto | Eventos em memória se perdem num crash entre a resposta e a drenagem (ex.: apontamento gravado, backflush não) | Drenagem imediata após cada resposta | Alta |
 | **L-11** | 🟡 *Overflow corrigido no toolchain (Pyro 80c2a7e "fail-fast int overflow on every engine"): `INT64_MAX + 1` agora aborta com `Overflow: integer addition` em vez de virar negativo; conferido na VM em 2026-10-28. O tipo decimal continua faltando.* Sem tipo decimal; `number` é binário (`0.1 + 0.2 = 0.30000000000000004`); **overflow de `int` dá a volta em silêncio na VM/AOT** (`INT64_MAX + 1` → negativo; ISSUES/27 aberta) | Verificado | Custos e valores com erro de arredondamento; contadores/somatórios corrompidos sem erro | `round(x*100)/100` na exibição | **Crítica** para custos |
@@ -535,6 +537,19 @@ no branch combinado, além do que cada frente registrou em `docs/fase2/`:
   zero; quantidade fracionada em produto UN) foram corrigidos e conferidos por
   HTTP: MONT-01 de OEE 0 para 0,96 com `desempenho_medido: false`; 12,5 UN →
   422 no pedido e na OP. Os limites restantes estão no CHANGELOG.
+
+**Executáveis sem compilador C (2026-11-07)**, nesta máquina sem MinGW, com
+`build.ps1` caindo para `cryoc bundle`:
+
+- Suítes do `build.ps1` todas verdes; `emp.exe`, `landing.exe`, `compras.exe` e
+  `qualidade.exe` gerados (~10,4 MB cada); `test_landing_http.py` 11/11 no `.exe`.
+- Com os quatro `.exe` empacotados no ar (dados num diretório descartável):
+  `módulos ativos: 17 de 17`; compra recebida em 108 ms com o saldo certo
+  (ACO 12,5 KG, PARAF 40 UN); compra de 2,5 UN recebida no plugin e recusada
+  pelo estoque (saldo igual); `test_realtime_llm.py` 12/12 em modo dev; nada
+  no stderr de nenhum processo.
+- A primeira execução de cada `.exe` novo leva ~4 s (varredura do antivírus);
+  as seguintes partem em ~70 ms.
 
 **Não verificado:** carga/concorrência, execução como serviço Windows, backends
 go/node para o ERP completo (L-17), navegadores além do Chromium/Edge, perfis

@@ -2,6 +2,35 @@
 
 ## Não lançado
 
+### Corrigido — problemas achados na verificação dos `.exe` empacotados
+- **Auditoria perdia linhas ao parar o serviço.** Até 20 linhas ficavam só na
+  memória e a linguagem não avisa o desligamento (L-08). Agora cada linha vai
+  ao disco na hora: o segmento atual (até 20 linhas) é regravado
+  atomicamente e, cheio, fecha para sempre. Conferido: 5 linhas no disco
+  depois de matar o `emp.exe`. Teste em `test_eventos`.
+- **`recebido_em` virava texto** no pedido de compra recebido. O plugin de
+  compras passou a usar uma struct `PedidoCompra` (com atribuição a campo);
+  o campo continua número. Pedidos gravados antes carregam normalmente.
+- **Item recusado pelo estoque sumia sem rastro no pedido de compra.** O
+  plugin assina `estoque.compra_item_rejeitado` e anota no campo
+  `rejeitados` do pedido (ex.: `PARAF:2.5 (quantidade de PARAF deve ser
+  inteira (unidade UN))`); o pedido segue `RECEBIDO`.
+- `_com(...)` em produção **fica**: structs têm semântica de referência, e
+  trocar por atribuição a campo alteraria a OP/etapa original. Os
+  comentários agora dizem isso em vez de culpar a L-07.
+
+### Build sem compilador C
+- **`build.ps1` gera os `.exe` sem gcc.** Se não acha `gcc`, compila cada
+  programa para `.pyro` e o anexa à VM Go com `cryoc bundle` (~10,4 MB por
+  `.exe`, sem Python, Go ou C para rodar); com gcc continua pela rota AOT C.
+  Conferido com os quatro `.exe` empacotados: suítes verdes, landing 11/11,
+  fluxo de compra por HTTP e `test_realtime_llm.py` 12/12.
+- `/api/saude` da landing deixou de afirmar "C-AOT (MinGW GCC)" — diz que o
+  executável vem de uma das duas rotas.
+- ESCOPO: L-07 ✅ (atribuição a campo funciona em pyro, go e node); L-08 🟡 (o
+  log do `.exe` empacotado não se perde ao matar o processo; sinais e
+  desligamento gracioso continuam faltando).
+
 ### Corrigido — pendências das fases 2 e 3
 - **Recebimento de compra perdia a entrada no estoque.** O plugin de compras
   chamava `POST /api/estoque/entrada` no meio do próprio `/req`, mas o

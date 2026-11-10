@@ -87,8 +87,10 @@ pub fn nova(int numero, string operacao, string descricao, string posto, string 
     };
 }
 
-// Structs não têm atribuição de campo (L-07): toda mudança passa por
-// aqui, que reconstrói a etapa e soma 1 à versão.
+// Toda mudança passa por aqui, que cria uma etapa NOVA e soma 1 à versão.
+// Atribuir campo (`e.status = ...`, L-07) já funciona, mas structs têm
+// semântica de referência: alteraria a etapa que o chamador ainda guarda
+// (e a lista de onde ela veio) antes de a gravação dar certo.
 fn _com(EtapaOP e, string status, number entrada, number boas, number refugo,
         int inicio, int fim, string operador, string erro, Medicao[] medicoes) -> EtapaOP ={
     return EtapaOP {

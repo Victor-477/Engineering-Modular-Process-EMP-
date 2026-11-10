@@ -192,7 +192,7 @@ fn interpretar_prompt(string prompt_raw) -> string ={
 fn responder_saude(int porta) -> string ={
     return "{\"status\":\"ok\",\"servico\":\"EMP Industrial Landing & Agent Prompt\","
         + "\"versao\":\"0.2.0\",\"porta\":" + to_string(porta)
-        + ",\"fases_modulares\":10,\"compilador\":\"Pyro C-AOT (MinGW GCC)\","
+        + ",\"fases_modulares\":10,\"compilador\":\"Pyro (C-AOT via gcc ou VM Go empacotada)\","
         + "\"design_system\":\"Forja\",\"chao_de_fabrica\":\"CONECTADO\"}";
 }
 

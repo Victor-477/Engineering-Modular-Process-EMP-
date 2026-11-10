@@ -7,5 +7,5 @@ contrato=1
 prefixo=/api/compras
 url=http://127.0.0.1:8092
 depende=estoque
-assina=estoque.falta,estoque.abaixo_minimo
+assina=estoque.falta,estoque.abaixo_minimo,estoque.compra_item_rejeitado
 perfis_escrita=admin,comprador

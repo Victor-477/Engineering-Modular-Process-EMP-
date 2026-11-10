@@ -97,8 +97,9 @@ fn _ler(int id) -> OrdemProducao ={
     return json_decode(bruto) as OrdemProducao;
 }
 
-// Structs não têm atribuição de campo (L-07): toda mudança de estado
-// reconstrói a OP inteira aqui, num único lugar.
+// Toda mudança de estado cria uma OP NOVA aqui, num único lugar. Atribuir
+// campo (`op.status = ...`, L-07) já funciona, mas structs têm semântica
+// de referência: alteraria a OP original, que os chamadores ainda usam.
 fn _com(OrdemProducao op, string status, number produzido, number refugo) -> OrdemProducao ={
     return OrdemProducao {
         id: op.id, produto: op.produto, quantidade: op.quantidade,
