@@ -1,0 +1,144 @@
+// Contas, senhas e sessões com `test fn` — rodar com:
+//   python ../Burnout/cryoc.py test tests/test_usuarios.cryo --backend pyro
+
+import "../src/nucleo/contrato.cryo"  as k;
+import "../src/nucleo/persist.cryo"   as db;
+import "../src/nucleo/usuarios.cryo"  as usuarios;
+import "../src/nucleo/seguranca.cryo" as seg;
+
+const string DIR = "build/test_usuarios";
+const string SENHA = "chave-de-fenda 9";
+
+fn _zerar() ={
+    if (!is_dir("build")) { make_dir("build"); }
+    if (!is_dir(DIR)) { make_dir(DIR); }
+    if (file_exists(db::caminho(DIR, "usuarios"))) { delete_file(db::caminho(DIR, "usuarios")); }
+    usuarios::abrir(DIR, 12);
+    seg::configurar("");
+}
+
+fn _req(string metodo, string query, string corpo, string usuario, string perfil) -> k::Requisicao ={
+    return k::Requisicao { metodo: metodo, rota: "", query: query, corpo: corpo, usuario: usuario, perfil: perfil };
+}
+
+fn _criar(string corpo) -> int ={
+    return usuarios::rotear("/usuarios", _req("POST", "", corpo, "ana", "admin")).status;
+}
+
+fn _alterar(string login, string corpo) -> int ={
+    return usuarios::rotear("/usuarios/alterar", _req("POST", "login=" + login, corpo, "ana", "admin")).status;
+}
+
+fn _admin() ={
+    _zerar();
+    assert(_criar("login=ana&nome=Ana&perfil=admin&senha=" + url_encode(SENHA)) == 201, "cria a admin");
+}
+
+fn _entrar(string login, string senha, int agora) -> k::Resposta ={
+    return usuarios::entrar("usuario=" + login + "&senha=" + url_encode(senha), agora);
+}
+
+fn _token(k::Resposta r) -> string ={
+    assert(r.status == 200, "entrou: " + r.corpo);
+    int i = find(r.corpo, "\"token\":\"") + 9;
+    return r.corpo[i..i + 64];
+}
+
+fn _quem(string token) -> string ={
+    map<string,string> req = {};
+    req["header:authorization"] = "Bearer " + token;
+    return seg::identificar(req);
+}
+
+test fn primeiro_usuario_fecha_o_acesso_aberto() ={
+    _zerar();
+    assert(seg::modo_aberto() && _quem("") == "dev:admin", "sem ninguém: modo dev");
+    assert(_criar("login=joao&nome=Joao&perfil=operador&senha=12345678") == 422, "o primeiro tem de ser admin");
+    assert(seg::modo_aberto(), "a recusa não fecha nada");
+    assert(_criar("login=ana&nome=Ana&perfil=admin&senha=curta") == 422, "senha curta");
+    assert(_criar("login=Ana%0Ax&nome=Ana&perfil=admin&senha=12345678") == 422, "login com quebra de linha");
+    _admin();
+    assert(!seg::modo_aberto() && _quem("") == "", "agora exige login");
+    // Reinício: continua fechado.
+    usuarios::abrir(DIR, 12);
+    assert(!seg::modo_aberto(), "fechado depois de reiniciar");
+    // Arquivo esvaziado não reabre o acesso.
+    write_file(db::caminho(DIR, "usuarios"), "");
+    usuarios::abrir(DIR, 12);
+    assert(!seg::modo_aberto() && _quem("") == "", "arquivo vazio não volta ao modo dev");
+}
+
+test fn senha_e_token_nao_ficam_gravados() ={
+    _admin();
+    string t = _token(_entrar("ana", SENHA, now_ms()));
+    string arq = read_file(db::caminho(DIR, "usuarios"));
+    assert(!contains(arq, SENHA) && !contains(arq, t), "nem senha nem token no disco");
+    string lista = usuarios::rotear("/usuarios", _req("GET", "", "", "ana", "admin")).corpo;
+    assert(contains(lista, "\"ana\"") && !contains(lista, "hash") && !contains(lista, "sal\""), "lista sem hash: " + lista);
+}
+
+test fn sessao_identifica_expira_e_sai() ={
+    _admin();
+    int agora = now_ms();
+    string t = _token(_entrar("ANA", SENHA, agora));
+    assert(_quem(t) == "ana:admin", "login sem diferenciar maiúsculas");
+    assert(_quem(t[0..63] + "x") == "", "token errado");
+    int h = 3600000;
+    assert(usuarios::login_da_sessao(t, agora + 11 * h) == "ana", "11 h depois ainda vale");
+    assert(usuarios::login_da_sessao(t, agora + 22 * h) == "ana", "o uso renovou");
+    assert(usuarios::login_da_sessao(t, agora + 35 * h) == "", "13 h sem uso: expirou");
+    assert(_quem(t) == "", "expirada não volta");
+    string t2 = _token(_entrar("ana", SENHA, now_ms()));
+    usuarios::sair(t2);
+    assert(_quem(t2) == "", "saiu");
+}
+
+test fn cinco_erros_bloqueiam_por_cinco_minutos() ={
+    _admin();
+    int agora = now_ms();
+    k::Resposta inexistente = _entrar("ninguem", "qualquer-uma", agora);
+    for (int i in 0..5) {
+        k::Resposta r = _entrar("ana", "senha errada", agora);
+        assert(r.status == 401 && r.corpo == inexistente.corpo, "mesma resposta de login inexistente");
+    }
+    assert(_entrar("ana", SENHA, agora).status == 429, "bloqueada até com a senha certa");
+    assert(_entrar("ana", SENHA, agora + 299000).status == 429, "ainda bloqueada");
+    assert(_entrar("ana", SENHA, agora + 300001).status == 200, "liberada depois de 5 min");
+}
+
+test fn senha_provisoria_precisa_ser_trocada() ={
+    _admin();
+    assert(_criar("login=joao&nome=Joao&perfil=operador&senha=provisoria1") == 201, "cria operador");
+    string t = _token(_entrar("joao", "provisoria1", now_ms()));
+    string outra = _token(_entrar("joao", "provisoria1", now_ms()));
+    assert(usuarios::precisa_trocar("joao") && !usuarios::precisa_trocar("ana"), "só o joao precisa trocar");
+    k::Resposta r = usuarios::trocar_senha(_req("POST", "", "atual=errada123&nova=definitiva1", "joao", "operador"), t);
+    assert(r.status == 403, "exige a senha atual");
+    r = usuarios::trocar_senha(_req("POST", "", "atual=provisoria1&nova=definitiva1", "joao", "operador"), t);
+    assert(r.status == 200, "trocou: " + r.corpo);
+    assert(!usuarios::precisa_trocar("joao"), "não precisa mais");
+    assert(_quem(t) == "joao:operador" && _quem(outra) == "", "fica esta sessão, caem as outras");
+    assert(_entrar("joao", "provisoria1", now_ms()).status == 401, "senha antiga não serve");
+}
+
+test fn gestao_exige_admin_e_preserva_o_ultimo() ={
+    _admin();
+    assert(usuarios::rotear("/usuarios", _req("GET", "", "", "x", "pcp")).status == 403, "pcp não lista");
+    assert(_alterar("ana", "ativo=false") == 409, "não desativa o único admin");
+    assert(_alterar("ana", "perfil=pcp") == 409, "não rebaixa o único admin");
+    assert(_criar("login=bia&nome=Bia&perfil=admin&senha=provisoria1") == 201, "segunda admin");
+    string t = _token(_entrar("bia", "provisoria1", now_ms()));
+    assert(_alterar("bia", "perfil=pcp") == 200 && _quem(t) == "bia:pcp", "perfil novo vale na hora");
+    assert(_alterar("bia", "ativo=false") == 200 && _quem(t) == "", "desativar derruba a sessão");
+    assert(_entrar("bia", "provisoria1", now_ms()).status == 403, "desativada não entra");
+    assert(_alterar("ninguem", "ativo=false") == 404, "inexistente");
+}
+
+test fn tokens_de_integracao_em_texto_ou_hash() ={
+    _admin();
+    assert(seg::configurar("tk-clp:clp:operador, sha256:" + sha256("tk-bi") + ":bi:consulta, lixo") == 2, "dois válidos");
+    assert(_quem("tk-clp") == "clp:operador", "em texto");
+    assert(_quem("tk-bi") == "bi:consulta", "por hash");
+    assert(_quem(sha256("tk-bi")) == "", "o hash em si não serve de token");
+    assert(usuarios::trocar_senha(_req("POST", "", "atual=a&nova=12345678", "clp", "operador"), "tk-clp").status == 409, "integração não tem senha");
+}

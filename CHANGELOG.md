@@ -2,6 +2,28 @@
 
 ## Não lançado
 
+### Novo — usuários, senhas e sessões (v0.3.0)
+- **Login no painel e no terminal**, no lugar do campo de token. Tela **Usuários**
+  (admin): criar, mudar perfil, desativar, redefinir senha. Criar o primeiro
+  admin encerra o modo dev.
+- Senhas com PBKDF2-SHA256 (600 mil iterações, sal por usuário); sessões
+  aleatórias, guardadas só como SHA-256; bloqueio após 5 erros; senha provisória
+  obriga a troca; o último admin ativo não pode ser desativado nem rebaixado.
+- `ERP_TOKENS` continua valendo, agora para integrações, e aceita o hash do token.
+- Logins aceitos e recusados vão para a auditoria.
+- **`emp.exe` passa a sair sempre por `cryoc bundle`** e exige o toolchain na
+  branch `dev`: o runtime C não tem `pbkdf2_sha256`.
+- `tests/test_usuarios.cryo` (7 casos).
+
+### Corrigido — painel
+- Listas de posto vazias em turnos, custos, coleta e preventiva: não dava para
+  alocar operador nem cadastrar taxa. Nada preenchia `.sel-posto`.
+- A tela Histórico & Arquivo dava erro de script ao abrir (faltava o título).
+- Cartões de indicador do BI, da coleta e do arquivo sem fundo nem destaque, e
+  etiquetas de situação sempre cinza: usavam classes que o estilo não tinha.
+- Pedido atrasado há menos de um dia aparecia como "No prazo" no BI.
+- O menu lateral cortava os últimos itens e o bloco do operador em telas baixas.
+
 ### Corrigido — módulos que ignoravam os eventos em produção
 Os testes montavam eventos e pastas à mão e escondiam isto; no `emp.exe` com
 dados da demo, o BI mostrava 0 pedidos (havia 5) e custos nulos.

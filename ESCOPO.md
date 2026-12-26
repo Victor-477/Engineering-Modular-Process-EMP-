@@ -84,7 +84,7 @@ baixadas do estoque.
 
 ### 2.2 Planejado (próximas fases e extensões modulares)
 
-Todas as 10 fases modulares planejadas inicialmente foram integralmente implementadas e validadas (101 testes automatizados). Extensões futuras podem incluir:
+Todas as 10 fases modulares planejadas inicialmente foram integralmente implementadas e validadas (121 testes automatizados). Extensões futuras podem incluir:
 
 | Módulo / Recurso | Interno/Plugin | Depende de | Observação |
 |---|---|---|---|
@@ -105,7 +105,7 @@ dependem de criptografia/TLS (L-04) e de banco de dados (L-02).
 ┌─────────────────────────────────────────▼─────────────────────────────────────────┐
 │ emp.exe  (um processo, um laço de requisições)                                   │
 │                                                                                    │
-│  main.cryo ── http_accept ─► seguranca (token→usuário:perfil)                      │
+│  main.cryo ── http_accept ─► seguranca (sessão→usuário:perfil)                     │
 │                               │                                                    │
 │                               ▼                                                    │
 │                         registro.despachar(path)  ──► RBAC (perfis_escrita)         │
@@ -154,7 +154,7 @@ do plugin (`nucleo/plugins.cryo`).
 ### 3.3 Fluxo de uma requisição
 
 1. `http_accept()` devolve o mapa da requisição (método, path, query, corpo, `header:*`).
-2. `seguranca::identificar` resolve o token `Bearer` em `usuario:perfil` (401 se falhar).
+2. `seguranca::identificar` resolve a sessão (ou o token de integração) do `Bearer` em `usuario:perfil` (401 se falhar).
 3. `/api/sistema/*` é atendido pelo núcleo; o resto vai a `registro::despachar`.
 4. O registro acha o módulo pelo prefixo, confere se está **ativo** (503 se não) e,
    para métodos de escrita, se o perfil está em `perfis_escrita` (403 se não).
@@ -242,7 +242,8 @@ Engineering-Modular-Process-EMP-/
 │   │   ├── contrato.cryo      ABI: Modulo, Requisicao, Resposta, Evento
 │   │   ├── registro.cryo      registro, ordem de dependência, roteamento, entrega de eventos
 │   │   ├── eventos.cryo       fila de eventos e casamento de assinaturas
-│   │   ├── seguranca.cryo     tokens e perfis (RBAC)
+│   │   ├── seguranca.cryo     quem é: sessão ou token de integração (RBAC)
+│   │   ├── usuarios.cryo      contas, senhas (PBKDF2) e sessões
 │   │   ├── auditoria.cryo     trilha de auditoria em arquivos imutáveis
 │   │   ├── persist.cryo       coleções JSON com gravação atômica
 │   │   ├── form.cryo          leitura segura de form-urlencoded e números
@@ -290,6 +291,8 @@ Engineering-Modular-Process-EMP-/
 │   ├── test_relatorios.cryo   kpis, OTIF, postos e exportações analíticas
 │   ├── test_coleta.cryo       pulsos de CLP, telemetria analógica e parada crítica
 │   ├── test_arquivamento.cryo arquivamento histórico, retenção e desarquivamento
+│   ├── test_integracao.cryo   todos os módulos juntos, pelo barramento real
+│   ├── test_usuarios.cryo     login, bloqueio, sessão, senha provisória, último admin
 │   ├── test_landing_http.py   testes HTTP da landing page e console de prompt
 │   └── test_realtime_llm.py   testes cognitivos em tempo real do agente com ERP
 ├── tools/                     cargas de demonstração (via HTTP, modo dev), nesta ordem:
@@ -354,10 +357,14 @@ C:\EMP\
 
 | Controle | Implementação | Limite atual |
 |---|---|---|
-| Autenticação | `Authorization: Bearer <token>`; `ERP_TOKENS="tok:usuario:perfil,..."` | Tokens em texto puro; sem hash (L-04) |
+| Autenticação | Usuário e senha (`POST /api/sistema/entrar`) → token de sessão aleatório de 256 bits em `Authorization: Bearer` | Token no `localStorage`: sem cabeçalho próprio na resposta, não há cookie `HttpOnly` |
+| Senhas | PBKDF2-HMAC-SHA256, 600 mil iterações, sal por usuário; provisória obriga a troca | Cada login ocupa o servidor ~0,1 s (sequencial) |
+| Sessões | Em memória, só o SHA-256 do token; expiram com 12 h sem uso; desativar ou redefinir a senha as encerra | Reiniciar encerra todas |
+| Tentativas | 5 erros seguidos → login bloqueado por 5 min; login inexistente responde igual | Por login, não por endereço: dá para bloquear um colega de propósito |
+| Integrações | `ERP_TOKENS`, em texto ou `sha256:<hash>:usuario:perfil` | Sem validade nem revogação sem reiniciar |
 | Autorização | Leitura: autenticado. Escrita: perfil ∈ `perfis_escrita` do módulo | Granularidade por módulo, não por rota |
-| Modo dev | Sem `ERP_TOKENS` → tudo liberado como `dev:admin`, com aviso no console | Nunca usar em produção |
-| Auditoria | Toda escrita bem-sucedida: ms, usuário, método+rota, query | Cada linha vai ao disco na hora (segmento de até 20 linhas regravado); matar o processo não perde nada já registrado |
+| Modo dev | Sem usuários **e** sem `ERP_TOKENS` → tudo liberado como `dev:admin`, com aviso no console e na tela Usuários. Criar o primeiro admin encerra; arquivo de usuários vazio não reabre | Nunca usar em produção |
+| Auditoria | Todo login (aceito ou recusado) e toda escrita bem-sucedida: ms, usuário, método+rota, query | Cada linha vai ao disco na hora (segmento de até 20 linhas regravado); matar o processo não perde nada já registrado |
 | Transporte | HTTP puro | Sem TLS no servidor nativo: usar proxy reverso HTTPS (L-04) |
 | Entrada | form-urlencoded validado; números validados por `form::eh_numero` | `json_decode` aborta a VM (L-05) — não usado em entrada externa |
 | Plugins | Só via HTTP local; manifesto chave=valor; prefixo obrigatório `/api/` | Plugin roda com os mesmos privilégios do usuário do serviço |
@@ -384,7 +391,7 @@ Execução:
 
 ```powershell
 $env:ERP_PORTA="8080"; $env:ERP_DADOS="C:\EMP\dados"
-$env:ERP_TOKENS="tk-ana:ana:admin,tk-joao:joao:operador"
+# primeiro acesso: criar o admin em http://127.0.0.1:8080/#usuarios
 $env:PYRO_HTTP_TIMEOUT_MS="2000"          # prazo para cada requisição chegar inteira
 $env:PYRO_HTTP_CLIENT_TIMEOUT_MS="5000"   # prazo de cada chamada a plugin
 C:\EMP\emp.exe
@@ -427,7 +434,7 @@ Legenda — **Verificado**: reproduzido durante a construção deste esqueleto.
 | **L-01** | ✅ *Corrigido em `Cryo` af8eb26 (otimizador e inliner) e `Burnout` 8cf4104 (testes pyro/go/node); reprodução original conferida no EMP. As funções-ponte `_chamar_*` do registro continuam válidas, só deixaram de ser obrigatórias.* Original: o otimizador AST **apaga** uma variável local do tipo função cujo único uso é uma chamada (`fn(T)->R h = m.f; h(x);`) — gera código que referencia `h` inexistente | Verificado (pyro e node; some com `--no-opt`). Causa: `_read_counts` em `Cryo/optimize.py` conta só `Identifier`, não o nome de um `Call` | Despacho dinâmico de módulos — o coração da arquitetura — quebra em silêncio. `pyro build` não tem `--no-opt` | Chamar sempre via **parâmetro** (`_chamar_rotear(f, r)`) | **Crítica** |
 | **L-02** | Sem banco de dados, índices, transações, travas de arquivo | Código (tabela de natives) | Regravação O(n) por escrita; saldo e histórico podem divergir se a 2ª gravação falhar; duas instâncias corrompem dados | JSON por coleção + `write_file_atomic` | **Crítica** para escala |
 | **L-03** | Sem *append* em arquivo | Código | Log/auditoria exige regravar tudo | Segmentos de até N linhas: o atual é regravado a cada linha, os fechados nunca mais mudam | Média |
-| **L-04** | Sem hash (SHA-256/bcrypt), HMAC, aleatório criptográfico, comparação em tempo constante; servidor sem TLS | Código | Tokens/senhas em texto puro; sessão não assinável; tráfego em claro na rede da fábrica | Tokens fixos em variável de ambiente; proxy HTTPS externo | **Crítica** |
+| **L-04** | 🟡 *Na `dev` da linguagem há `sha256`, `hmac_sha256`, `random_token`, `constant_time_eq` e `pbkdf2_sha256`, e o EMP passou a usá-los (usuários, senhas e sessões). Continuam: **servidor sem TLS** e `pbkdf2_sha256` ausente do runtime C, por isso o `emp.exe` sai por `cryoc bundle`.* Original: Sem hash (SHA-256/bcrypt), HMAC, aleatório criptográfico, comparação em tempo constante; servidor sem TLS | Código | Tokens/senhas em texto puro; sessão não assinável; tráfego em claro na rede da fábrica | Tokens fixos em variável de ambiente; proxy HTTPS externo | **Crítica** |
 | **L-05** | 🟡 *2026-10-28: `json_valid(s)` (Cryo, desaçucarado no parser como `parse_int`) diz se `json_decode(s)` é seguro, sem abortar, em todos os backends; conferido contra o `encoding/json` do Go (o motor mais estrito) com 400 documentos mutados: 0 aprovados que o Go recusa. Exemplo em `Cryo/examples/example_json_valid.cryo`. Continuam: `json_decode` ainda aborta se chamado sem a guarda; `as T` ainda não valida tipos; o decodificador do **runtime C** é permissivo (aceita JSON inválido e não trata `\u`, `\b`, `\f`) — diverge do Go, não corrigido porque não há compilador C nesta máquina para verificar.* 🟡 *`to_int`/`to_number` têm o mesmo defeito (abortam em texto inválido, sem captura); `parse_int`/`parse_number` (Cryo ad3c869) devolvem opcional e o EMP v0.2 passou a usá-los em toda entrada externa.* Original: `json_decode` em texto inválido **aborta a VM e o `try/catch` não captura**; `as T` **não valida** (campo ausente vira `null`, `"codigo":5` entra como int em campo `string`) | Verificado | Um POST malformado derrubaria o servidor inteiro; dados de tipo errado persistidos em silêncio | Entrada externa só em form-urlencoded; JSON só para dados que o próprio ERP gravou | **Crítica** |
 | **L-06** | Sem carregamento dinâmico de código (carregar `.pyro`/DLL em runtime) | Código | Módulo interno exige recompilar o núcleo | Plugins como processos HTTP | Alta |
 | **L-07** | ✅ *Corrigido no toolchain (Cryo 3fed190, Burnout 24d7f54); conferido em 2026-11-07: `o.status = "LIBERADA"` e `o.qtd = o.qtd + 5` dão o mesmo resultado em pyro, go e node. O EMP **mantém** as funções `_com(...)` de propósito: structs têm semântica de referência (documentada; `b = a; b.s = "X"` muda `a` também, igual em pyro, go e node), e `_com` cria um valor novo sem mexer na OP/etapa que o chamador ainda guarda.* **Sem atribuição a campo de struct** (`op.status = "X"` é erro de sintaxe) | Verificado | Toda mudança de estado reconstrói a struct campo a campo; esquecer um campo zera o dado | Funções `_com(...)` que reconstroem a struct num só lugar | Alta |
@@ -463,7 +470,7 @@ Legenda — **Verificado**: reproduzido durante a construção deste esqueleto.
 | Coleção de movimentos cresce (ex.: 200 mil linhas) | L-02 | Cada movimento regrava MBs; resposta lenta, desgaste de disco | Alta em meses de uso |
 | Somatórios de custo/quantidade em `number` | L-11 | Centavos divergentes em relatórios e fechamento | Alta |
 | Contador inteiro passa de 2⁶³ ou multiplicação grande | L-11 | Valor negativo sem erro (VM não verifica overflow) | Baixa, grave |
-| Token capturado na rede (HTTP em claro) | L-04 | Acesso com perfil de outro usuário | Média sem proxy HTTPS |
+| Senha ou sessão capturada na rede (HTTP em claro) | L-04 | Acesso com perfil de outro usuário | Média sem proxy HTTPS |
 | Serviço parado/reiniciado pelo Windows | L-08 | Últimas linhas de auditoria e todo o log perdidos | Alta |
 | Variável local de tipo função em código novo de módulo | L-01 | Compila, e em runtime "função desconhecida" ou comportamento errado | Alta para quem não conhece a armadilha |
 | Necessidade de contar peças direto do CLP | L-19 | Impossível sem um gateway escrito em outra linguagem (fere R1) | Alta em OEE |

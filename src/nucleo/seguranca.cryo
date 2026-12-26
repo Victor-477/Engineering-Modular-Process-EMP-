@@ -1,37 +1,46 @@
 // ============================================================
-//  seguranca.cryo — autenticação por token e perfis (RBAC)
+//  seguranca.cryo — autenticação e perfis (RBAC)
 //
-//  Tokens vêm de ERP_TOKENS no formato "token:usuario:perfil,..."
-//  Perfis previstos: admin, pcp, operador, almoxarife, qualidade,
-//  consulta. O módulo declara quais perfis podem ESCREVER nele
+//  Dois jeitos de provar quem é, ambos em Authorization: Bearer:
+//    - sessão: token devolvido por POST /api/sistema/entrar
+//      (nucleo/usuarios.cryo);
+//    - integração: tokens fixos de ERP_TOKENS, para coletores e
+//      scripts, "token:usuario:perfil,...". Para não deixar o token em
+//      texto na configuração: "sha256:<hash>:usuario:perfil".
+//
+//  O módulo declara quais perfis podem ESCREVER nele
 //  (Modulo.perfis_escrita); leitura exige só estar autenticado.
 //
-//  Limite (ESCOPO.md, L-04): a linguagem não tem hash criptográfico
-//  nem comparação em tempo constante, então tokens ficam em texto
-//  puro na configuração e a comparação vaza tempo. Não há TLS no
-//  servidor nativo: em produção, colocar atrás de um proxy HTTPS.
+//  Aqui os tokens ficam como SHA-256 e a busca é pelo hash do que
+//  chegou, então o tempo da comparação não revela o token.
+//  Não há TLS no servidor nativo (L-04): em produção, colocar atrás
+//  de um proxy HTTPS, senão senha e token passam em claro na rede.
 // ============================================================
 
-map<string,string> _usuarios = {};   // token -> "usuario:perfil"
-bool _aberto = false;                // sem tokens configurados = modo desenvolvimento
+import "usuarios.cryo" as usuarios;
+
+map<string,string> _integracoes = {};   // sha256(token) -> "usuario:perfil"
 
 pub fn configurar(string spec) -> int ={
-    _usuarios = {};
+    _integracoes = {};
     for (string item in split(spec, ",")) {
         string[] partes = split(trim(item), ":");
-        if (len(partes) == 3) {
-            _usuarios[partes[0]] = partes[1] + ":" + partes[2];
+        if (len(partes) == 3 && len(partes[0]) > 0) {
+            _integracoes[sha256(partes[0])] = partes[1] + ":" + partes[2];
+        }
+        if (len(partes) == 4 && partes[0] == "sha256" && len(partes[1]) == 64) {
+            _integracoes[lower(partes[1])] = partes[2] + ":" + partes[3];
         }
     }
-    _aberto = len(keys(_usuarios)) == 0;
-    return len(keys(_usuarios));
+    return len(keys(_integracoes));
 }
 
+// Sem tokens e sem usuários: modo desenvolvimento, tudo liberado.
 pub fn modo_aberto() -> bool ={
-    return _aberto;
+    return len(keys(_integracoes)) == 0 && !usuarios::configurado();
 }
 
-fn _token(map<string,string> req) -> string ={
+pub fn token(map<string,string> req) -> string ={
     if (has(req, "header:authorization")) {
         string h = trim(req["header:authorization"]);
         if (starts_with(lower(h), "bearer ")) {
@@ -43,12 +52,14 @@ fn _token(map<string,string> req) -> string ={
 
 // Devolve "usuario:perfil", ou "" se não autenticado.
 pub fn identificar(map<string,string> req) -> string ={
-    if (_aberto) {
+    if (modo_aberto()) {
         return "dev:admin";
     }
-    string t = _token(req);
-    if (len(t) > 0 && has(_usuarios, t)) {
-        return _usuarios[t];
-    }
+    string t = token(req);
+    if (len(t) == 0) { return ""; }
+    string login = usuarios::login_da_sessao(t, now_ms());
+    if (len(login) > 0) { return login + ":" + usuarios::perfil_de(login); }
+    string chave = sha256(t);
+    if (has(_integracoes, chave)) { return _integracoes[chave]; }
     return "";
 }

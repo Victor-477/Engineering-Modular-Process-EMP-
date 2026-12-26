@@ -62,7 +62,7 @@ recusar apontamento naquele posto. Nenhum dos dois importa o outro.
 
 `/terminal#PRENSA-01` é a tela do tablet ao lado da máquina: uma instrução por
 vez, botões grandes, fila do posto e atualização a cada segundo. A página
-abre sem token; a API usa o mesmo token do painel.
+abre sem login; a API usa a mesma sessão do painel (usuário e senha na engrenagem).
 
 | | |
 |---|---|
@@ -117,7 +117,6 @@ Em terminais separados (ou como serviços de fundo no Windows):
 .\build\compras.exe            # porta 8092
 
 # 2. Núcleo do ERP
-$env:ERP_TOKENS="tk-ana:ana:admin,tk-joao:joao:operador,tk-rui:rui:almoxarife,tk-lia:lia:manutencao"
 $env:PYRO_HTTP_TIMEOUT_MS="2000"
 .\build\emp.exe                # painel em http://127.0.0.1:8080, terminal em /terminal
 
@@ -130,6 +129,21 @@ $env:PYRO_HTTP_TIMEOUT_MS="2000"
 > ~200 ms por requisição — medido: atualização do painel em 67 ms pelo IP
 > contra 669 ms por `localhost`.
 
+### Usuários e acesso
+
+O EMP nasce **aberto** (modo dev: qualquer um na rede é admin). Antes de usar de
+verdade, abra `http://127.0.0.1:8080/#usuarios` e crie o primeiro administrador:
+a partir daí painel, terminal e API exigem login. Os demais usuários recebem uma
+senha provisória, mostrada uma vez, e escolhem a própria no primeiro acesso.
+
+- Cinco senhas erradas seguidas bloqueiam o login por 5 minutos.
+- A sessão vale 12 h sem uso (`ERP_SESSAO_HORAS`); reiniciar o serviço encerra todas.
+- Esqueceu a senha: outro admin usa **Redefinir senha**. Tenha pelo menos dois admins.
+- Coletores e scripts usam tokens fixos em `ERP_TOKENS`, não senha. Para não deixar
+  o token em texto, grave o SHA-256 dele: `sha256:<hash>:clp-01:operador`.
+- O servidor não tem TLS: fora de uma rede confiável, ponha um proxy HTTPS na
+  frente, senão a senha passa em claro.
+
 ### Variáveis de Ambiente
 
 | Variável | Padrão | Descrição |
@@ -137,7 +151,8 @@ $env:PYRO_HTTP_TIMEOUT_MS="2000"
 | `ERP_PORTA` | `8080` | Porta HTTP do núcleo do ERP |
 | `ERP_DADOS` | `dados` | Diretório de persistência JSON |
 | `ERP_PLUGINS` | `plugins` | Diretório dos manifestos `*.plugin` |
-| `ERP_TOKENS` | vazio | `token:usuario:perfil,...` — vazio = **modo dev**, sem autenticação |
+| `ERP_TOKENS` | vazio | Tokens de integração: `token:usuario:perfil,...` ou `sha256:<hash>:usuario:perfil,...`. Sem tokens **e** sem usuários = **modo dev**, sem autenticação |
+| `ERP_SESSAO_HORAS` | `12` | Validade da sessão sem uso, em horas |
 | `PYRO_HTTP_TIMEOUT_MS` | `10000` | Prazo para uma requisição chegar inteira (use 1000–2000) |
 | `PYRO_HTTP_CLIENT_TIMEOUT_MS` | `15000` | Prazo de cada chamada a um plugin externo |
 | `LANDING_PORTA` | `8088` | Porta HTTP da Landing Page e Prompt Console |
@@ -206,7 +221,7 @@ curl -X POST http://127.0.0.1:8088/api/prompt -d "prompt=status+fabrica"
 
 ## Testes e Verificação
 
-### 1. Testes Unitários Nativos em Cryo (101 testes)
+### 1. Testes Unitários Nativos em Cryo (121 testes)
 Compilados e executados via `cryoc test`:
 ```bash
 python ../Burnout/cryoc.py tests/test_nucleo.cryo --backend pyro --run
@@ -223,6 +238,8 @@ python ../Burnout/cryoc.py test tests/test_turnos.cryo --backend pyro
 python ../Burnout/cryoc.py test tests/test_relatorios.cryo --backend pyro
 python ../Burnout/cryoc.py test tests/test_coleta.cryo --backend pyro
 python ../Burnout/cryoc.py test tests/test_arquivamento.cryo --backend pyro
+python ../Burnout/cryoc.py test tests/test_integracao.cryo --backend pyro
+python ../Burnout/cryoc.py test tests/test_usuarios.cryo --backend pyro
 ```
 
 ### 2. Testes de Integração HTTP da Landing Page (11 testes)

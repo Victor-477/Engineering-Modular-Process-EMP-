@@ -1,0 +1,368 @@
+// ============================================================
+//  usuarios.cryo — contas, senhas e sessões
+//
+//  Senha: PBKDF2-HMAC-SHA256 com sal aleatório por usuário. O número
+//  de iterações fica gravado com o hash, para poder subir depois sem
+//  invalidar as senhas antigas.
+//  Sessão: token aleatório de 256 bits entregue uma vez ao navegador;
+//  aqui só fica o SHA-256 dele, em memória. Reiniciar o serviço
+//  encerra todas as sessões. Expira por inatividade.
+//
+//  Enquanto não existe nenhum usuário (nem ERP_TOKENS) o EMP roda em
+//  modo desenvolvimento. O primeiro usuário tem de ser admin, e a
+//  partir dele o acesso exige login. O arquivo existir já basta para
+//  fechar o acesso: se ele se corromper, o EMP não volta a abrir.
+//
+//  Rotas (tratadas em main.cryo, prefixo /api/sistema):
+//    POST /entrar             usuario=&senha=          (sem autenticação)
+//    POST /sair
+//    POST /senha              atual=&nova=
+//    GET  /usuarios                                    (admin)
+//    POST /usuarios           login=&nome=&perfil=&senha=          (admin)
+//    POST /usuarios/alterar?login=X   nome=&perfil=&ativo=&senha=  (admin)
+//
+//  Limite: o servidor não informa o endereço de quem pede (L-09), então
+//  o bloqueio por tentativas é por login, não por máquina.
+// ============================================================
+
+import "contrato.cryo" as k;
+import "persist.cryo"  as db;
+import "form.cryo"     as form;
+
+string[] PERFIS = ["admin", "pcp", "operador", "almoxarife", "manutencao",
+                   "qualidade", "comercial", "diretoria", "consulta"];
+
+const int ITERACOES = 600000;       // ~0,1 s por login
+const int SENHA_MIN = 8;
+const int MAX_FALHAS = 5;
+const int BLOQUEIO_MS = 300000;     // 5 min
+
+pub struct Usuario {
+    string login;
+    string nome;
+    string perfil;
+    string sal;
+    string hash;
+    int iteracoes;
+    bool ativo;
+    bool trocar_senha;      // senha provisória definida por um admin
+    int criado_em;
+    int ultimo_acesso;
+}
+
+string _dir = "";
+bool _configurado = false;
+int _validade_ms = 43200000;            // 12 h sem uso
+map<string,string> _usuarios = {};      // login -> json(Usuario)
+map<string,string> _sessoes = {};       // sha256(token) -> login
+map<string,int> _expira = {};           // sha256(token) -> ms
+map<string,int> _falhas = {};           // login -> tentativas erradas seguidas
+map<string,int> _bloqueado_ate = {};    // login -> ms
+
+// ── estado ────────────────────────────────────────────────
+
+pub fn abrir(string dir, int horas_sessao) ={
+    _dir = dir;
+    if (!is_dir(dir)) { make_dir(dir); }
+    _configurado = file_exists(db::caminho(dir, "usuarios"));
+    _usuarios = db::carregar(dir, "usuarios");
+    _validade_ms = clamp(horas_sessao, 1, 720) * 3600000;
+    _sessoes = {};
+    _expira = {};
+    _falhas = {};
+    _bloqueado_ate = {};
+}
+
+pub fn configurado() -> bool ={
+    return _configurado;
+}
+
+pub fn total() -> int ={
+    return len(keys(_usuarios));
+}
+
+fn _ler(string login) -> Usuario ={
+    return json_decode(_usuarios[login]) as Usuario;
+}
+
+fn _gravar(Usuario u) -> bool ={
+    string antes = "";
+    if (has(_usuarios, u.login)) { antes = _usuarios[u.login]; }
+    _usuarios[u.login] = json_encode(u);
+    if (db::salvar(_dir, "usuarios", _usuarios)) {
+        _configurado = true;
+        return true;
+    }
+    // Disco falhou: a memória volta a ser o que está gravado.
+    if (len(antes) > 0) { _usuarios[u.login] = antes; } else { remove(_usuarios, u.login); }
+    return false;
+}
+
+// O que pode sair pela API: nunca o sal nem o hash.
+fn _publico(Usuario u) -> string ={
+    return "{\"login\":" + json_encode(u.login) + ",\"nome\":" + json_encode(u.nome)
+        + ",\"perfil\":" + json_encode(u.perfil) + ",\"ativo\":" + to_string(u.ativo)
+        + ",\"trocar_senha\":" + to_string(u.trocar_senha)
+        + ",\"criado_em\":" + to_string(u.criado_em)
+        + ",\"ultimo_acesso\":" + to_string(u.ultimo_acesso) + "}";
+}
+
+fn _admins_ativos_sem(string login) -> int ={
+    int n = 0;
+    for (string l in keys(_usuarios)) {
+        Usuario u = _ler(l);
+        if (l != login && u.ativo && u.perfil == "admin") { n = n + 1; }
+    }
+    return n;
+}
+
+// ── senhas ────────────────────────────────────────────────
+
+fn _derivar(string senha, string sal, int iteracoes) -> string ={
+    return pbkdf2_sha256(senha, sal, iteracoes, 32);
+}
+
+// "" se serve, senão o motivo.
+fn _senha_recusada(string senha, string login) -> string ={
+    if (len(senha) < SENHA_MIN) { return "a senha precisa de ao menos " + to_string(SENHA_MIN) + " caracteres"; }
+    if (len(senha) > 128) { return "a senha pode ter no máximo 128 caracteres"; }
+    if (lower(senha) == login) { return "a senha não pode ser igual ao login"; }
+    return "";
+}
+
+fn _com_senha(Usuario u, string senha, bool provisoria) -> Usuario ={
+    string sal = random_token(16);
+    return Usuario {
+        login: u.login, nome: u.nome, perfil: u.perfil, sal: sal,
+        hash: _derivar(senha, sal, ITERACOES), iteracoes: ITERACOES,
+        ativo: u.ativo, trocar_senha: provisoria,
+        criado_em: u.criado_em, ultimo_acesso: u.ultimo_acesso
+    };
+}
+
+fn _login_valido(string login) -> bool ={
+    if (len(login) < 2 || len(login) > 32) { return false; }
+    for (int i in 0..len(login)) {
+        if (!contains("abcdefghijklmnopqrstuvwxyz0123456789._-", login[i..i + 1])) { return false; }
+    }
+    return true;
+}
+
+// ── sessões ───────────────────────────────────────────────
+
+fn _encerrar(string chave) ={
+    if (has(_sessoes, chave)) { remove(_sessoes, chave); }
+    if (has(_expira, chave)) { remove(_expira, chave); }
+}
+
+fn _encerrar_do_usuario(string login, string exceto) ={
+    for (string c in keys(_sessoes)) {
+        if (_sessoes[c] == login && c != exceto) { _encerrar(c); }
+    }
+}
+
+// Login do dono da sessão, renovando a validade; "" se não vale.
+pub fn login_da_sessao(string token, int agora) -> string ={
+    if (len(token) == 0) { return ""; }
+    string chave = sha256(token);
+    if (!has(_sessoes, chave)) { return ""; }
+    string login = _sessoes[chave];
+    if (_expira[chave] <= agora || !has(_usuarios, login) || !_ler(login).ativo) {
+        _encerrar(chave);
+        return "";
+    }
+    _expira[chave] = agora + _validade_ms;
+    return login;
+}
+
+pub fn perfil_de(string login) -> string ={
+    if (!has(_usuarios, login)) { return ""; }
+    return _ler(login).perfil;
+}
+
+pub fn precisa_trocar(string login) -> bool ={
+    return has(_usuarios, login) && _ler(login).trocar_senha;
+}
+
+pub fn sair(string token) ={
+    _encerrar(sha256(token));
+}
+
+// ── entrar ────────────────────────────────────────────────
+
+fn _anotar_falha(string login, int agora) ={
+    // Logins inventados não podem encher a memória.
+    if (len(keys(_falhas)) > 1000) {
+        for (string l in keys(_falhas)) {
+            if (!has(_usuarios, l)) {
+                remove(_falhas, l);
+                if (has(_bloqueado_ate, l)) { remove(_bloqueado_ate, l); }
+            }
+        }
+    }
+    int n = 1;
+    if (has(_falhas, login)) { n = _falhas[login] + 1; }
+    if (n >= MAX_FALHAS) {
+        _bloqueado_ate[login] = agora + BLOQUEIO_MS;
+        n = 0;
+    }
+    _falhas[login] = n;
+}
+
+pub fn entrar(string corpo, int agora) -> k::Resposta ={
+    map<string,string> f = form::ler(corpo);
+    string login = lower(form::campo(f, "usuario"));
+    string senha = "";
+    if (has(f, "senha")) { senha = f["senha"]; }
+    if (!_login_valido(login) || len(senha) == 0 || len(senha) > 128) {
+        return k::erro(401, "usuário ou senha incorretos");
+    }
+    if (has(_bloqueado_ate, login)) {
+        if (_bloqueado_ate[login] > agora) {
+            int min = (_bloqueado_ate[login] - agora) / 60000 + 1;
+            return k::erro(429, "muitas tentativas: espere " + to_string(min) + " min");
+        }
+        remove(_bloqueado_ate, login);
+    }
+    // Login inexistente também paga o PBKDF2, e a resposta é a mesma: nem o
+    // texto nem o tempo dizem quais logins existem.
+    bool existe = has(_usuarios, login);
+    string sal = "00000000000000000000000000000000";
+    string esperado = "";
+    int iteracoes = ITERACOES;
+    if (existe) {
+        Usuario alvo = _ler(login);
+        sal = alvo.sal;
+        esperado = alvo.hash;
+        iteracoes = alvo.iteracoes;
+    }
+    bool confere = constant_time_eq(_derivar(senha, sal, iteracoes), esperado);
+    if (!existe || !confere) {
+        _anotar_falha(login, agora);
+        return k::erro(401, "usuário ou senha incorretos");
+    }
+    Usuario u = _ler(login);
+    if (!u.ativo) { return k::erro(403, "usuário desativado: procure um administrador"); }
+    if (has(_falhas, login)) { remove(_falhas, login); }
+
+    for (string c in keys(_expira)) {
+        if (_expira[c] <= agora) { _encerrar(c); }
+    }
+    string token = random_token(32);
+    string chave = sha256(token);
+    _sessoes[chave] = login;
+    _expira[chave] = agora + _validade_ms;
+    Usuario visto = Usuario {
+        login: u.login, nome: u.nome, perfil: u.perfil, sal: u.sal, hash: u.hash,
+        iteracoes: u.iteracoes, ativo: u.ativo, trocar_senha: u.trocar_senha,
+        criado_em: u.criado_em, ultimo_acesso: agora
+    };
+    _gravar(visto);
+    return k::ok("{\"token\":" + json_encode(token) + ",\"usuario\":" + json_encode(u.login)
+        + ",\"nome\":" + json_encode(u.nome) + ",\"perfil\":" + json_encode(u.perfil)
+        + ",\"trocar_senha\":" + to_string(u.trocar_senha)
+        + ",\"expira_em\":" + to_string(_expira[chave]) + "}");
+}
+
+// ── rotas autenticadas ────────────────────────────────────
+
+fn _campo_senha(map<string,string> f, string nome) -> string ={
+    // Sem trim: espaço faz parte da senha.
+    if (has(f, nome)) { return f[nome]; }
+    return "";
+}
+
+// Troca a própria senha e derruba as outras sessões da conta.
+pub fn trocar_senha(k::Requisicao r, string token) -> k::Resposta ={
+    if (!has(_usuarios, r.usuario)) { return k::erro(409, "este acesso não tem senha (token de integração)"); }
+    map<string,string> f = form::ler(r.corpo);
+    Usuario u = _ler(r.usuario);
+    string atual = _campo_senha(f, "atual");
+    string nova = _campo_senha(f, "nova");
+    if (len(atual) > 128 || !constant_time_eq(_derivar(atual, u.sal, u.iteracoes), u.hash)) {
+        return k::erro(403, "a senha atual não confere");
+    }
+    string motivo = _senha_recusada(nova, u.login);
+    if (len(motivo) > 0) { return k::erro(422, motivo); }
+    if (nova == atual) { return k::erro(422, "a senha nova precisa ser diferente da atual"); }
+    Usuario trocado = _com_senha(u, nova, false);
+    if (!_gravar(trocado)) { return k::erro(500, "falha ao gravar a senha"); }
+    _encerrar_do_usuario(u.login, sha256(token));
+    return k::ok(_publico(trocado));
+}
+
+fn _listar() -> string ={
+    string[] itens = [];
+    for (string l in sort(keys(_usuarios))) { itens = concat(itens, [_publico(_ler(l))]); }
+    return "[" + join(itens, ",") + "]";
+}
+
+fn _criar(k::Requisicao r) -> k::Resposta ={
+    map<string,string> f = form::ler(r.corpo);
+    string login = lower(form::campo(f, "login"));
+    string nome = form::campo(f, "nome");
+    string perfil = lower(form::campo(f, "perfil"));
+    string senha = _campo_senha(f, "senha");
+    if (!_login_valido(login)) { return k::erro(422, "login: 2 a 32 caracteres, só letras minúsculas sem acento, números, ponto, hífen e _"); }
+    if (has(_usuarios, login)) { return k::erro(409, "já existe o usuário " + login); }
+    if (len(nome) == 0 || len(nome) > 80) { return k::erro(422, "informe o nome (até 80 caracteres)"); }
+    if (index_of(PERFIS, perfil) < 0) { return k::erro(422, "perfil inválido: " + perfil); }
+    string motivo = _senha_recusada(senha, login);
+    if (len(motivo) > 0) { return k::erro(422, motivo); }
+    bool primeiro = !_configurado;
+    if (primeiro && perfil != "admin") {
+        return k::erro(422, "o primeiro usuário precisa ser admin: a partir dele o acesso exige login");
+    }
+    Usuario novo = Usuario {
+        login: login, nome: nome, perfil: perfil, sal: "", hash: "", iteracoes: 0,
+        ativo: true, trocar_senha: false, criado_em: now_ms(), ultimo_acesso: 0
+    };
+    // O primeiro escolheu a própria senha; os demais trocam ao entrar.
+    novo = _com_senha(novo, senha, !primeiro);
+    if (!_gravar(novo)) { return k::erro(500, "falha ao gravar o usuário"); }
+    return k::criado(_publico(novo));
+}
+
+fn _alterar(k::Requisicao r) -> k::Resposta ={
+    string login = lower(k::param(r, "login"));
+    if (!has(_usuarios, login)) { return k::erro(404, "usuário inexistente"); }
+    map<string,string> f = form::ler(r.corpo);
+    Usuario u = _ler(login);
+    string nome = form::campo_ou(f, "nome", u.nome);
+    string perfil = lower(form::campo_ou(f, "perfil", u.perfil));
+    string ativo_txt = lower(form::campo_ou(f, "ativo", to_string(u.ativo)));
+    string senha = _campo_senha(f, "senha");
+    if (len(nome) > 80) { return k::erro(422, "nome: até 80 caracteres"); }
+    if (index_of(PERFIS, perfil) < 0) { return k::erro(422, "perfil inválido: " + perfil); }
+    if (ativo_txt != "true" && ativo_txt != "false") { return k::erro(422, "ativo deve ser true ou false"); }
+    bool ativo = ativo_txt == "true";
+    if (u.ativo && u.perfil == "admin" && (!ativo || perfil != "admin") && _admins_ativos_sem(login) == 0) {
+        return k::erro(409, "é o único admin ativo: promova outro antes");
+    }
+    Usuario novo = Usuario {
+        login: u.login, nome: nome, perfil: perfil, sal: u.sal, hash: u.hash,
+        iteracoes: u.iteracoes, ativo: ativo, trocar_senha: u.trocar_senha,
+        criado_em: u.criado_em, ultimo_acesso: u.ultimo_acesso
+    };
+    if (len(senha) > 0) {
+        string motivo = _senha_recusada(senha, login);
+        if (len(motivo) > 0) { return k::erro(422, motivo); }
+        novo = _com_senha(novo, senha, true);
+    }
+    if (!_gravar(novo)) { return k::erro(500, "falha ao gravar o usuário"); }
+    if (len(senha) > 0 || !ativo) { _encerrar_do_usuario(login, ""); }
+    if (len(senha) > 0) {
+        if (has(_falhas, login)) { remove(_falhas, login); }
+        if (has(_bloqueado_ate, login)) { remove(_bloqueado_ate, login); }
+    }
+    return k::ok(_publico(novo));
+}
+
+// GET/POST /usuarios e POST /usuarios/alterar — só admin.
+pub fn rotear(string rota, k::Requisicao r) -> k::Resposta ={
+    if (r.perfil != "admin") { return k::erro(403, "só admin gerencia usuários"); }
+    if (rota == "/usuarios" && r.metodo == "GET") { return k::ok(_listar()); }
+    if (rota == "/usuarios" && r.metodo == "POST") { return _criar(r); }
+    if (rota == "/usuarios/alterar" && r.metodo == "POST") { return _alterar(r); }
+    return k::nao_encontrado();
+}

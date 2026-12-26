@@ -5,7 +5,10 @@
 # Rota com gcc (MinGW): .cryo -> bytecode .pyro -> C (AOT) -> gcc -> .exe
 # Rota sem gcc:         .cryo -> bytecode .pyro -> VM Go + bytecode anexado
 #                       (cryoc bundle) -> .exe
+# O emp usa sempre a segunda: o runtime C nao tem pbkdf2_sha256 (senhas).
 # Nos dois casos o .exe nao precisa de Python, Go nem C para rodar.
+#
+# Precisa do toolchain na branch dev (natives de criptografia 120-125).
 #
 # CRYO_HOME aponta para o checkout do toolchain (pastas Burnout/, Cryo/, Pyro/).
 # Padrao: a pasta acima deste repositorio.
@@ -30,9 +33,9 @@ $gcc = Get-Command gcc -ErrorAction SilentlyContinue
 if ($gcc) { Write-Host "== executaveis via AOT C ($($gcc.Source))" }
 else      { Write-Host "== sem gcc: executaveis via cryoc bundle (VM Go + bytecode)" }
 
-function Build-Exe([string]$fonte, [string]$nome) {
+function Build-Exe([string]$fonte, [string]$nome, [bool]$aot = $true) {
     Write-Host "== $fonte -> build\$nome.exe"
-    if ($gcc) {
+    if ($gcc -and $aot) {
         python $pyro build $fonte -o "build/$nome.exe"
         if ($LASTEXITCODE -ne 0) { throw "build de $nome falhou" }
         return
@@ -60,13 +63,13 @@ Write-Host "== testes de etapas e roteiros (cryoc test)"
 python $cryoc test tests/test_etapas.cryo --backend pyro
 if ($LASTEXITCODE -ne 0) { throw "testes de etapas falharam" }
 
-foreach ($t in @("pedidos", "estoque", "oee", "mrp", "programacao", "lotes", "custos", "manutencao", "turnos", "relatorios", "coleta", "arquivamento", "integracao")) {
+foreach ($t in @("pedidos", "estoque", "oee", "mrp", "programacao", "lotes", "custos", "manutencao", "turnos", "relatorios", "coleta", "arquivamento", "integracao", "usuarios")) {
     Write-Host "== testes de $t (cryoc test)"
     python $cryoc test "tests/test_$t.cryo" --backend pyro
     if ($LASTEXITCODE -ne 0) { throw "testes de $t falharam" }
 }
 
-Build-Exe src/main.cryo emp
+Build-Exe src/main.cryo emp $false
 Build-Exe src/landing.cryo landing
 Get-ChildItem "$emp\plugins_src" -Directory | ForEach-Object {
     Build-Exe "plugins_src/$($_.Name)/$($_.Name).cryo" $_.Name

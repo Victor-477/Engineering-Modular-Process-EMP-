@@ -12,23 +12,29 @@
 //    ERP_PORTA      (8080)
 //    ERP_DADOS      (dados)       diretório de dados
 //    ERP_PLUGINS    (plugins)     diretório de manifestos de plugins
-//    ERP_TOKENS     ("")          "token:usuario:perfil,..." — vazio = modo dev
+//    ERP_TOKENS     ("")          tokens de integração: "token:usuario:perfil,..."
+//                                 ou "sha256:<hash>:usuario:perfil,..."
+//    ERP_SESSAO_HORAS (12)        validade da sessão sem uso
+//  Sem ERP_TOKENS e sem usuários cadastrados: modo dev, tudo liberado.
 //
-//  Build Windows (executável único, sem VM nem Python em runtime):
-//    python Burnout/pyro.py build src/main.cryo -o build/emp.exe
+//  Build Windows (executável único, sem Python nem Go em runtime): pela
+//  VM Go, porque o runtime C não tem PBKDF2 — ver build.ps1.
+//    python Burnout/cryoc.py bundle src/main.cryo -o build/emp.exe
 // ============================================================
 
 import "nucleo/contrato.cryo"  as k;
 import "nucleo/registro.cryo"  as reg;
 import "nucleo/eventos.cryo"   as ev;
+import "nucleo/usuarios.cryo"  as usuarios;
 import "nucleo/seguranca.cryo" as seg;
 import "nucleo/auditoria.cryo" as audit;
+import "nucleo/form.cryo"      as form;
 import "nucleo/plugins.cryo"   as plugins;
 import "nucleo/painel.cryo"    as painel;
 import "nucleo/terminal.cryo"  as terminal;
 import "modulos/catalogo.cryo" as catalogo;
 
-const string VERSAO = "0.2.0";
+const string VERSAO = "0.3.0";
 
 fn cfg(string nome, string padrao) -> string ={
     string v = env(nome);
@@ -38,7 +44,17 @@ fn cfg(string nome, string padrao) -> string ={
 
 // ── rotas do próprio núcleo (/api/sistema) ────────────────
 
-fn sistema(string path, k::Requisicao r) -> k::Resposta ={
+fn sistema(string path, k::Requisicao r, string token) -> k::Resposta ={
+    if (path == "/api/sistema/sair" && r.metodo == "POST") {
+        usuarios::sair(token);
+        return k::ok("{}");
+    }
+    if (path == "/api/sistema/senha" && r.metodo == "POST") {
+        return usuarios::trocar_senha(r, token);
+    }
+    if (path == "/api/sistema/usuarios" || starts_with(path, "/api/sistema/usuarios/")) {
+        return usuarios::rotear(path[len("/api/sistema")..], r);
+    }
     if (path == "/api/sistema/saude") {
         return k::ok("{\"status\":\"ok\",\"versao\":" + json_encode(VERSAO)
             + ",\"modulos\":" + to_string(reg::total())
@@ -54,6 +70,7 @@ fn sistema(string path, k::Requisicao r) -> k::Resposta ={
     if (path == "/api/sistema/sessao") {
         return k::ok("{\"usuario\":" + json_encode(r.usuario)
             + ",\"perfil\":" + json_encode(r.perfil)
+            + ",\"trocar_senha\":" + to_string(usuarios::precisa_trocar(r.usuario))
             + ",\"modo_aberto\":" + to_string(seg::modo_aberto()) + "}");
     }
     return k::nao_encontrado();
@@ -61,6 +78,17 @@ fn sistema(string path, k::Requisicao r) -> k::Resposta ={
 
 fn html(string corpo) -> k::Resposta ={
     return k::Resposta { status: 200, tipo: "text/html; charset=utf-8", corpo: corpo };
+}
+
+fn entrar(string corpo) -> k::Resposta ={
+    k::Resposta resp = usuarios::entrar(corpo, now_ms());
+    // O login vai para uma trilha separada por tabulação: json_encode tira
+    // quebras de linha e tabulações de quem tentar forjar um registro.
+    string login = form::campo(form::ler(corpo), "usuario");
+    if (len(login) > 40) { login = login[0..40]; }
+    string acao = resp.status == 200 ? "LOGIN" : "LOGIN RECUSADO";
+    audit::registrar(json_encode(login), acao, to_string(resp.status));
+    return resp;
 }
 
 fn atender(map<string,string> req) -> k::Resposta ={
@@ -72,6 +100,9 @@ fn atender(map<string,string> req) -> k::Resposta ={
     if (path == "/terminal" && req["method"] == "GET") {
         return html(terminal::pagina());
     }
+    if (path == "/api/sistema/entrar" && req["method"] == "POST") {
+        return entrar(req["body"]);
+    }
     string quem = seg::identificar(req);
     if (len(quem) == 0) {
         return k::erro(401, "não autenticado");
@@ -81,10 +112,16 @@ fn atender(map<string,string> req) -> k::Resposta ={
         metodo: req["method"], rota: "", query: req["query"],
         corpo: req["body"], usuario: up[0], perfil: up[1]
     };
-    if (starts_with(path, "/api/sistema/")) {
-        return sistema(path, r);
+    bool livre = path == "/api/sistema/sessao" || path == "/api/sistema/senha" || path == "/api/sistema/sair";
+    if (!livre && usuarios::precisa_trocar(r.usuario)) {
+        return k::erro(403, "troque a senha provisória antes de continuar");
     }
-    k::Resposta resp = reg::despachar(path, r);
+    k::Resposta resp = k::nao_encontrado();
+    if (starts_with(path, "/api/sistema/")) {
+        resp = sistema(path, r, seg::token(req));
+    } else {
+        resp = reg::despachar(path, r);
+    }
     if (!k::eh_leitura(r) && resp.status < 300) {
         audit::registrar(r.usuario, r.metodo + " " + path, r.query);
     }
@@ -99,6 +136,7 @@ string dir_plugins = cfg("ERP_PLUGINS", "plugins");
 
 if (!is_dir(dir_dados)) { make_dir(dir_dados); }
 audit::abrir(dir_dados + "/auditoria", 20);
+usuarios::abrir(dir_dados + "/sistema", parse_int(cfg("ERP_SESSAO_HORAS", "12")) ?? 12);
 int n_tokens = seg::configurar(env("ERP_TOKENS"));
 
 print("EMP " + VERSAO);
@@ -116,9 +154,10 @@ int ativos = reg::iniciar_todos(dir_dados);
 reg::drenar_eventos(1000);
 print("  módulos ativos: " + to_string(ativos) + " de " + to_string(reg::total()));
 if (seg::modo_aberto()) {
-    print("  ATENÇÃO: ERP_TOKENS vazio — modo desenvolvimento, sem autenticação");
+    print("  ATENÇÃO: nenhum usuário nem ERP_TOKENS — modo desenvolvimento, sem autenticação");
+    print("  para exigir login, crie o primeiro admin em /#usuarios");
 } else {
-    print("  usuários configurados: " + to_string(n_tokens));
+    print("  usuários: " + to_string(usuarios::total()) + ", tokens de integração: " + to_string(n_tokens));
 }
 
 if (!http_listen(porta)) {
