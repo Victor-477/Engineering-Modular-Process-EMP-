@@ -2,6 +2,35 @@
 
 ## Não lançado
 
+### Corrigido — módulos que ignoravam os eventos em produção
+Os testes montavam eventos e pastas à mão e escondiam isto; no `emp.exe` com
+dados da demo, o BI mostrava 0 pedidos (havia 5) e custos nulos.
+- **Custos, manutenção, turnos e arquivamento não reagiam à produção**: liam
+  `e.corpo`, campo que `Evento` não tem (o certo é `dados`), e a linguagem não
+  acusa (L-23). Produtividade por operador, desgaste da preventiva, apuração ao
+  concluir a OP e arquivamento automático ficavam parados. Agora contam **só** o
+  evento da etapa: a última etapa publica também `producao.apontada` com as
+  mesmas peças, e somar os dois dobraria.
+- **Relatórios liam arquivos que não existem**: cada módulo grava na própria
+  pasta, e o BI procurava pedidos, taxas, preços e turnos na dele. OTIF dava
+  sempre 100% e o alerta gerencial nunca saía. Passou a usar as funções
+  públicas dos módulos; custo real, desvio e desvio % deixaram de ser nulos.
+- **O id de uma OP arquivada se repetia após reiniciar** (reproduzido: OP 10
+  arquivada, reinício, OP nova com id 10). O arquivamento informa à produção até
+  onde os ids já foram usados.
+- **Pulso de CLP com OP não avançava a OP**: a coleta publicava
+  `producao.apontada` por conta própria. Agora aponta pela produção, com as
+  mesmas regras (posto parado, etapa atual, quantidade). Se a OP recusar, o
+  pulso continua contado e a resposta traz `apontamento_erro`.
+- **Parada de segurança não podia ser encerrada** e sumia ao reiniciar: a coleta
+  só publicava `maquina.parada`. Agora a manutenção assina
+  `coleta.alerta_critico` e abre uma parada `SEGURANCA` de verdade.
+- Apurar o custo ao concluir não marca mais a OP como fechada: só `/fechar`.
+- **Novo** `tests/test_integracao.cryo` (7 casos): todos os módulos, cada um na
+  sua pasta, pelo barramento real. Contra o código anterior, falha nos 7.
+- **Novo** `tools/verificar_campos.py`, no `build.ps1`: acha acesso a campo que
+  a struct não tem.
+
 ### Corrigido — problemas achados na verificação dos `.exe` empacotados
 - **Auditoria perdia linhas ao parar o serviço.** Até 20 linhas ficavam só na
   memória e a linguagem não avisa o desligamento (L-08). Agora cada linha vai

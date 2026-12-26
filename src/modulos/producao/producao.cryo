@@ -201,11 +201,7 @@ fn iniciar(string dir) -> bool ={
     _dir = dir;
     _ordens = db::carregar(dir, "ordens");
     _execucoes = db::carregar(dir, "etapas");
-    map<string,string> arq = db::carregar(dir, "ordens_arquivadas");
-    int max_ativa = db::maior_id(_ordens);
-    int max_arq = db::maior_id(arq);
-    int maior = max_ativa > max_arq ? max_ativa : max_arq;
-    _proximo = maior + 1;
+    _proximo = db::maior_id(_ordens) + 1;
     return true;
 }
 
@@ -301,6 +297,12 @@ pub fn execucao_da_op(int op_id) -> etp::Execucao ={
     }
     OrdemProducao op = _ler(op_id);
     return _execucao(op);
+}
+
+// Garante que as próximas OPs terão id maior que `ate` (o arquivamento
+// chama ao iniciar, com o maior id arquivado).
+pub fn reservar_ids(int ate) ={
+    if (ate >= _proximo) { _proximo = ate + 1; }
 }
 
 pub fn remover_ativa(int id) -> bool ={
@@ -544,6 +546,26 @@ fn _apontar(k::Requisicao r) -> k::Resposta ={
     if (res.status != 200) { return _resposta_falha(res); }
     OrdemProducao nova = _aplicar(op, ex, i, res, "apontar", boa, refugo, operador, "");
     return k::ok(_op_json(nova));
+}
+
+// Apontamento vindo de outro módulo (coleta/CLP), pela mesma regra de
+// /apontar. Só vale se a etapa atual da OP for a deste posto: a contagem
+// da prensa não pode virar produção da solda. "" se apontou, ou o motivo.
+pub fn apontar_automatico(int id, string posto, number boa, number refugo, string operador) -> string ={
+    if (!has(_ordens, to_string(id))) { return "OP " + to_string(id) + " inexistente"; }
+    etp::Execucao ex = _execucao(_ler(id));
+    int i = etp::indice_atual(ex.etapas);
+    if (i >= 0 && len(ex.etapas[i].posto) > 0 && ex.etapas[i].posto != posto) {
+        return "a etapa atual da OP " + to_string(id) + " é no posto " + ex.etapas[i].posto + ", não em " + posto;
+    }
+    k::Resposta r = _apontar(k::Requisicao {
+        metodo: "POST", rota: "/apontar", query: "id=" + to_string(id),
+        corpo: "boa=" + to_string(boa) + "&refugo=" + to_string(refugo) + "&operador=" + url_encode(operador),
+        usuario: operador, perfil: "operador"
+    });
+    if (r.status == 200) { return ""; }
+    map<string,string> m = json_decode(r.corpo) as map<string,string>;
+    return m["erro"];
 }
 
 // Ids em ordem crescente = ordem de criação (mais antigas primeiro).

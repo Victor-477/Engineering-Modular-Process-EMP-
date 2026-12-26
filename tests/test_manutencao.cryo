@@ -22,7 +22,6 @@ fn _req(string metodo, string rota, string corpo) -> k::Requisicao ={
     }
     return k::Requisicao {
         metodo: metodo,
-        caminho: "/api/manutencao" + r,
         rota: r,
         query: q,
         corpo: corpo,
@@ -107,7 +106,7 @@ test fn desgaste_por_ciclos_e_alerta() ={
     // Simula apontamento de 86 ciclos (86 >= 85% de 100 -> ALERTA)
     _evento(manutencao::descritor().ao_evento, k::Evento {
         id: 1, tipo: "producao.etapa_apontada", origem: "producao",
-        corpo: "posto=PRENSA&delta_boas=85&delta_refugo=1&tempo_min=2.0", criado_em: now_ms()
+        dados: "posto=PRENSA&delta_boas=85&delta_refugo=1&tempo_min=2.0", ts: now_ms()
     });
 
     k::Resposta r = _rotear(manutencao::descritor().rotear, _req("GET", "/preventivas?posto=PRENSA", ""));
@@ -125,7 +124,7 @@ test fn desgaste_vencido_e_publica_evento() ={
     // Aponta 105 ciclos acumulados (105 >= 100 -> VENCIDO)
     _evento(manutencao::descritor().ao_evento, k::Evento {
         id: 1, tipo: "producao.etapa_apontada", origem: "producao",
-        corpo: "posto=PRENSA&delta_boas=100&delta_refugo=5&tempo_min=1.0", criado_em: now_ms()
+        dados: "posto=PRENSA&delta_boas=100&delta_refugo=5&tempo_min=1.0", ts: now_ms()
     });
 
     k::Resposta r = _rotear(manutencao::descritor().rotear, _req("GET", "/preventivas?posto=PRENSA", ""));
@@ -143,7 +142,7 @@ test fn executar_preventiva_e_historico() ={
     // Acumula 60 ciclos (vencido)
     _evento(manutencao::descritor().ao_evento, k::Evento {
         id: 1, tipo: "producao.etapa_apontada", origem: "producao",
-        corpo: "posto=PRENSA&delta_boas=60&delta_refugo=0&tempo_min=1.0", criado_em: now_ms()
+        dados: "posto=PRENSA&delta_boas=60&delta_refugo=0&tempo_min=1.0", ts: now_ms()
     });
 
     // Técnico executa a manutenção preventiva

@@ -179,10 +179,8 @@ def main():
         "posto": "MONTAGEM-01", "qtd": "10", "refugo": "0", "op": str(op_id)
     })
 
-    # Apontamento de conclusão da OP
-    st_apt, b_apt, lat_apt = req(f"{ERP_URL}/api/producao/apontar?id={op_id}", method="POST", data={
-        "boa": "10", "refugo": "0", "operador": "agente_autonomo"
-    })
+    # O pulso já aponta na OP: aqui só se confere o resultado.
+    st_apt, b_apt, lat_apt = req(f"{ERP_URL}/api/producao/ordem?id={op_id}")
     op_apontada = json.loads(b_apt)
 
     log_step(passos, f"Apontamento e Conclusao da OP #{op_id}", lat_pulso + lat_apt, st_apt, {
@@ -190,7 +188,7 @@ def main():
         "Produzido": f"{op_apontada.get('produzido')} / {op_apontada.get('quantidade')} pecas",
         "Refugo": op_apontada.get("refugo"),
         "Status Final": op_apontada.get("status"),
-        "Operador": "agente_autonomo"
+        "Operador": "CLP_AUTO"
     })
     if op_apontada.get("status") != "CONCLUIDA":
         erros += 1

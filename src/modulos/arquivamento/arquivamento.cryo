@@ -454,6 +454,9 @@ fn iniciar(string dir) -> bool ={
     _ordens_arquivadas = db::carregar(dir, "ordens_arquivadas");
     _etapas_arquivadas = db::carregar(dir, "etapas_arquivadas");
     _config = db::carregar(dir, "config_arquivamento");
+    // A produção não enxerga esta pasta: avisa até onde os ids já foram
+    // usados, para uma OP nova nunca repetir o número de uma arquivada.
+    producao::reservar_ids(db::maior_id(_ordens_arquivadas));
     if (!has(_config, "dias_retencao")) {
         _config["dias_retencao"] = "30";
         _config["auto_arquivamento"] = "false";
@@ -469,7 +472,7 @@ fn ao_evento(k::Evento e) -> bool ={
         if (_config["auto_arquivamento"] == "true") {
             int dias = parse_int(_config["dias_retencao"]) ?? 30;
             if (dias == 0) {
-                map<string,string> d = form::ler(e.corpo);
+                map<string,string> d = form::ler(e.dados);
                 int op_id = form::inteiro(d, "op", 0);
                 if (op_id > 0) {
                     arquivar_op(op_id, "AUTO_CONCLUSAO", "sistema");

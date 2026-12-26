@@ -23,7 +23,7 @@
 //    coleta.pulso_registrado         posto=&qtd=&refugo=&acumulado=
 //    coleta.alerta_critico           dispositivo=&posto=&valor=&limite=&motivo=
 //    coleta.estado_alterado          posto=&estado=&motivo=
-//    maquina.parada                  parada=&posto=&categoria=&motivo=&inicio= (se emergência crítica)
+//      (a manutenção responde ao alerta crítico abrindo a parada do posto)
 //
 //  Eventos assinados:
 //    maquina.parada, maquina.liberada
@@ -226,15 +226,12 @@ pub fn registrar_pulso(k::Requisicao r) -> k::Resposta ={
     number novo_ref = cp.refugo_acumulado + refugo;
     int novo_aponts = cp.total_apontamentos;
 
-    // Se fornecida uma OP, dispara apontamento automático no módulo de produção
+    // Com uma OP, aponta nela pela produção. A máquina contou as peças de
+    // qualquer modo: se a OP recusar, o pulso fica e a resposta diz por quê.
+    string recusa = "";
     if (op_id > 0) {
-        novo_aponts = novo_aponts + 1;
-        ev::publicar("producao.apontada", "coleta",
-            "op=" + to_string(op_id) +
-            "&boa=" + to_string(qtd) +
-            "&refugo=" + to_string(refugo) +
-            "&posto=" + posto +
-            "&operador=CLP_AUTO");
+        recusa = producao::apontar_automatico(op_id, posto, qtd, refugo, "CLP_AUTO");
+        if (len(recusa) == 0) { novo_aponts = novo_aponts + 1; }
     }
 
     int agora = now_ms();
@@ -258,6 +255,10 @@ pub fn registrar_pulso(k::Requisicao r) -> k::Resposta ={
         "&refugo=" + to_string(refugo) +
         "&acumulado=" + to_string(novo_acum));
 
+    if (len(recusa) > 0) {
+        string base = json_encode(atualizado);
+        return k::ok(base[0..len(base) - 1] + ",\"apontamento_erro\":" + json_encode(recusa) + "}");
+    }
     return k::ok(json_encode(atualizado));
 }
 
@@ -292,21 +293,14 @@ pub fn registrar_telemetria(k::Requisicao r) -> k::Resposta ={
         st = "CRITICO";
         alerta_txt = "LIMITE CRÍTICO: " + disp_cod + " (" + to_string(valor) + " " + unidade + " >= " + to_string(l_critico) + ")";
         
-        // Emissão de alerta crítico e parada de emergência automática
+        // A manutenção assina este alerta e abre a parada do posto (que
+        // publica maquina.parada e bloqueia os apontamentos).
         ev::publicar("coleta.alerta_critico", "coleta",
             "dispositivo=" + disp_cod +
             "&posto=" + posto +
             "&valor=" + to_string(valor) +
             "&limite=" + to_string(l_critico) +
             "&motivo=" + url_encode(alerta_txt));
-
-        // Aciona parada automática no barramento
-        ev::publicar("maquina.parada", "coleta",
-            "parada=AUTO-" + to_string(_prox_leitura) +
-            "&posto=" + posto +
-            "&categoria=SEGURANCA" +
-            "&motivo=" + url_encode(alerta_txt) +
-            "&inicio=" + to_string(now_ms()));
     } else if (valor >= l_alerta) {
         st = "ALERTA";
         alerta_txt = "Aviso: " + disp_cod + " (" + to_string(valor) + " " + unidade + " >= " + to_string(l_alerta) + ")";
@@ -519,7 +513,7 @@ pub fn descritor() -> k::Modulo ={
         versao: "1.0.0",
         contrato: 1,
         prefixo: "/api/coleta",
-        depende: ["cadastros"],
+        depende: ["cadastros", "producao"],
         assina: ["maquina.parada", "maquina.liberada"],
         perfis_escrita: ["admin", "pcp", "manutencao", "operador"],
         iniciar: iniciar,

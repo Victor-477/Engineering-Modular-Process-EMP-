@@ -44,6 +44,10 @@ function Build-Exe([string]$fonte, [string]$nome) {
     Remove-Item -Force "build/$nome.pyro"
 }
 
+Write-Host "== campos de struct (L-23)"
+python tools/verificar_campos.py
+if ($LASTEXITCODE -ne 0) { throw "ha acesso a campo de struct que nao existe" }
+
 Write-Host "== testes do nucleo (VM Pyro)"
 python $cryoc tests/test_nucleo.cryo --backend pyro --run -o build/testes.pyro
 if ($LASTEXITCODE -ne 0) { throw "testes do nucleo falharam" }
@@ -56,7 +60,7 @@ Write-Host "== testes de etapas e roteiros (cryoc test)"
 python $cryoc test tests/test_etapas.cryo --backend pyro
 if ($LASTEXITCODE -ne 0) { throw "testes de etapas falharam" }
 
-foreach ($t in @("pedidos", "estoque", "oee", "mrp", "programacao", "lotes", "custos", "manutencao", "turnos", "relatorios", "coleta", "arquivamento")) {
+foreach ($t in @("pedidos", "estoque", "oee", "mrp", "programacao", "lotes", "custos", "manutencao", "turnos", "relatorios", "coleta", "arquivamento", "integracao")) {
     Write-Host "== testes de $t (cryoc test)"
     python $cryoc test "tests/test_$t.cryo" --backend pyro
     if ($LASTEXITCODE -ne 0) { throw "testes de $t falharam" }

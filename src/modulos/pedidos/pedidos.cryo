@@ -233,6 +233,14 @@ pub fn pedido(int id) -> Pedido ={
     return _ler(id);
 }
 
+pub fn todos_pedidos() -> Pedido[] ={
+    Pedido[] lista = [];
+    for (string id in sort(keys(_pedidos))) {
+        lista = concat(lista, [_ler(parse_int(id) ?? 0)]);
+    }
+    return lista;
+}
+
 pub fn pedidos_abertos() -> Pedido[] ={
     Pedido[] lista = [];
     for (string id in sort(keys(_pedidos))) {

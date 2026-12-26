@@ -25,7 +25,6 @@ fn _req(string metodo, string rota, string corpo) -> k::Requisicao ={
     }
     return k::Requisicao {
         metodo: metodo,
-        caminho: "/api/lotes" + r,
         rota: r,
         query: q,
         corpo: corpo,
@@ -122,7 +121,7 @@ test fn auto_lote_e_genealogia_producao() ={
 
     // Simula apontamento etapa 1 da OP 5 (faz 10 unidades -> consome 20 chapas)
     k::Evento ev1 = k::Evento {
-        tipo: "producao.etapa_apontada",
+        id: 1, tipo: "producao.etapa_apontada",
         origem: "producao",
         dados: "op=5&produto=MOTOR&etapa=1&posto=PRENSA-01&delta_boas=10&delta_refugo=0",
         ts: now_ms()
@@ -135,7 +134,7 @@ test fn auto_lote_e_genealogia_producao() ={
 
     // Simula apontamento final da OP 5 (10 unidades boas -> consome 40 parafusos da etapa 0)
     k::Evento ev2 = k::Evento {
-        tipo: "producao.apontada",
+        id: 1, tipo: "producao.apontada",
         origem: "producao",
         dados: "op=5&produto=MOTOR&posto=MONTAGEM&boa=10&refugo=0",
         ts: now_ms()
@@ -165,13 +164,13 @@ test fn rastreamento_backward_e_forward() ={
 
     // Produção de 5 motores na OP 8
     _evento(lotes::descritor().ao_evento, k::Evento {
-        tipo: "producao.etapa_apontada",
+        id: 1, tipo: "producao.etapa_apontada",
         origem: "producao",
         dados: "op=8&produto=MOTOR&etapa=1&posto=PRENSA-01&delta_boas=5&delta_refugo=0",
         ts: now_ms()
     });
     _evento(lotes::descritor().ao_evento, k::Evento {
-        tipo: "producao.apontada",
+        id: 1, tipo: "producao.apontada",
         origem: "producao",
         dados: "op=8&produto=MOTOR&posto=MONTAGEM&boa=5&refugo=0",
         ts: now_ms()
@@ -211,13 +210,13 @@ test fn expedicao_e_recall_de_cliente() ={
 
     // OP 12 produz 5 motores
     _evento(lotes::descritor().ao_evento, k::Evento {
-        tipo: "producao.etapa_apontada",
+        id: 1, tipo: "producao.etapa_apontada",
         origem: "producao",
         dados: "op=12&produto=MOTOR&etapa=1&posto=PRENSA-01&delta_boas=5&delta_refugo=0",
         ts: now_ms()
     });
     _evento(lotes::descritor().ao_evento, k::Evento {
-        tipo: "producao.apontada",
+        id: 1, tipo: "producao.apontada",
         origem: "producao",
         dados: "op=12&produto=MOTOR&posto=MONTAGEM&boa=5&refugo=0",
         ts: now_ms()
@@ -225,7 +224,7 @@ test fn expedicao_e_recall_de_cliente() ={
 
     // Pedido 77 é expedido para a montadora VOLTS com 3 motores
     _evento(lotes::descritor().ao_evento, k::Evento {
-        tipo: "pedido.expedido",
+        id: 1, tipo: "pedido.expedido",
         origem: "pedidos",
         dados: "pedido=77&cliente=VOLTS&itens=MOTOR:3",
         ts: now_ms()

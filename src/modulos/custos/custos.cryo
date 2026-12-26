@@ -112,6 +112,14 @@ fn _r2(number v) -> number ={
     return round(v * 100.0) / 100.0;
 }
 
+pub fn preco(string produto) -> number ={
+    return _obter_preco(produto);
+}
+
+pub fn taxa(string posto) -> number ={
+    return _obter_taxa(posto);
+}
+
 fn _obter_preco(string produto) -> number ={
     if (has(_precos, produto)) {
         PrecoMaterial pm = json_decode(_precos[produto]) as PrecoMaterial;
@@ -262,10 +270,13 @@ pub fn analisar_op(int op_id) -> AnaliseCustoOp ={
     number desvio_pct = total_padrao > 0.0 ? _r2((desvio * 100.0) / total_padrao) : 0.0;
     string situacao = desvio <= 0.01 ? "FAVORAVEL" : "DESFAVORAVEL";
 
-    bool fechada = has(_fechamentos, to_string(op_id));
+    // O fechamento preliminar (gravado sozinho em op.concluida) tem
+    // `fechada: false`: só /fechar encerra a apuração.
+    bool fechada = false;
     int fechada_em = 0;
-    if (fechada) {
+    if (has(_fechamentos, to_string(op_id))) {
         AnaliseCustoOp salvo = json_decode(_fechamentos[to_string(op_id)]) as AnaliseCustoOp;
+        fechada = salvo.fechada;
         fechada_em = salvo.fechada_em;
     }
 
@@ -464,9 +475,10 @@ fn iniciar(string dir) -> bool ={
 
 fn ao_evento(k::Evento e) -> bool ={
     if (e.tipo == "op.concluida") {
-        map<string,string> p = form::ler(e.corpo);
+        map<string,string> p = form::ler(e.dados);
         int op_id = form::inteiro(p, "op", 0);
-        if (op_id > 0) {
+        // Não sobrescreve um fechamento definitivo.
+        if (op_id > 0 && !analisar_op(op_id).fechada) {
             // Auto analisa custo e armazena fechamento preliminar
             AnaliseCustoOp a = analisar_op(op_id);
             _fechamentos[to_string(op_id)] = json_encode(a);

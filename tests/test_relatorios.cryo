@@ -8,6 +8,7 @@ import "../src/modulos/cadastros/cadastros.cryo"     as cadastros;
 import "../src/modulos/producao/producao.cryo"       as producao;
 import "../src/modulos/pedidos/pedidos.cryo"         as pedidos;
 import "../src/modulos/custos/custos.cryo"           as custos;
+import "../src/modulos/turnos/turnos.cryo"           as turnos;
 import "../src/modulos/relatorios/relatorios.cryo"   as relatorios;
 
 fn _iniciar(fn(string)->bool f, string dir) -> bool ={ return f(dir); }
@@ -25,7 +26,6 @@ fn _req(string metodo, string rota, string corpo) -> k::Requisicao ={
     }
     return k::Requisicao {
         metodo: metodo,
-        caminho: "/api/relatorios" + r,
         rota: r,
         query: q,
         corpo: corpo,
@@ -40,7 +40,7 @@ fn _preparar(string caso) -> string ={
     string dir = "build/test_relatorios/" + caso;
     if (!is_dir(dir)) { make_dir(dir); }
 
-    for (string c in ["produtos", "postos", "estruturas", "ordens", "etapas", "pedidos", "precos_materiais", "taxas_postos", "operadores", "config"]) {
+    for (string c in ["produtos", "postos", "estruturas", "ordens", "etapas", "pedidos", "precos", "taxas", "operadores", "config"]) {
         if (file_exists(db::caminho(dir, c))) { delete_file(db::caminho(dir, c)); }
     }
 
@@ -59,18 +59,19 @@ fn _preparar(string caso) -> string ={
     map<string,string> precos = {};
     precos["SUPORTE"] = "{\"produto\":\"SUPORTE\",\"preco_unitario\":45.0,\"atualizado_em\":1000}";
     precos["CHAPA"] = "{\"produto\":\"CHAPA\",\"preco_unitario\":12.0,\"atualizado_em\":1000}";
-    db::salvar(dir, "precos_materiais", precos);
+    db::salvar(dir, "precos", precos);
 
     map<string,string> taxas = {};
     taxas["PRENSA"] = "{\"posto\":\"PRENSA\",\"taxa_h\":80.0,\"atualizado_em\":1000}";
     taxas["SOLDA"] = "{\"posto\":\"SOLDA\",\"taxa_h\":95.0,\"atualizado_em\":1000}";
-    db::salvar(dir, "taxas_postos", taxas);
+    db::salvar(dir, "taxas", taxas);
 
     // Inicializa módulos
     _iniciar(cadastros::descritor().iniciar, dir);
     _iniciar(producao::descritor().iniciar, dir);
     _iniciar(pedidos::descritor().iniciar, dir);
     _iniciar(custos::descritor().iniciar, dir);
+    _iniciar(turnos::descritor().iniciar, dir);
     _iniciar(relatorios::descritor().iniciar, dir);
 
     return dir;
@@ -84,6 +85,7 @@ test fn kpis_gerenciais_consolidados() ={
     map<string,string> peds = {};
     peds["1"] = "{\"id\":1,\"cliente\":\"CLI-01\",\"itens\":[{\"produto\":\"SUPORTE\",\"quantidade\":100.0,\"ops\":[]}],\"status\":\"ABERTO\",\"criado_em\":" + to_string(agora) + ",\"entrega_prevista\":" + to_string(agora + 86400000) + ",\"expedido_em\":0,\"observacao\":\"\",\"motivo\":\"\",\"atualizado_em\":" + to_string(agora) + "}";
     db::salvar(dir, "pedidos", peds);
+    _iniciar(pedidos::descritor().iniciar, dir);
 
     // Executa requisição de KPIs
     k::Resposta res = _rotear(relatorios::descritor().rotear, _req("GET", "/kpis", ""));
@@ -107,6 +109,7 @@ test fn calculo_de_otif_e_lead_time_pedidos() ={
     peds["2"] = "{\"id\":2,\"cliente\":\"CLI-B\",\"itens\":[{\"produto\":\"CHAPA\",\"quantidade\":30.0,\"ops\":[]}],\"status\":\"EXPEDIDO\",\"criado_em\":1000,\"entrega_prevista\":500000000,\"expedido_em\":672800000,\"observacao\":\"\",\"motivo\":\"\",\"atualizado_em\":672800000}";
     peds["3"] = "{\"id\":3,\"cliente\":\"CLI-C\",\"itens\":[{\"produto\":\"CHAPA\",\"quantidade\":10.0,\"ops\":[]}],\"status\":\"CANCELADO\",\"criado_em\":1000,\"entrega_prevista\":500000000,\"expedido_em\":0,\"observacao\":\"\",\"motivo\":\"cancelado pelo cliente\",\"atualizado_em\":2000}";
     db::salvar(dir, "pedidos", peds);
+    _iniciar(pedidos::descritor().iniciar, dir);
 
     k::Resposta res = _rotear(relatorios::descritor().rotear, _req("GET", "/pedidos_otif", ""));
     assert(res.status == 200, "status GET /pedidos_otif 200");

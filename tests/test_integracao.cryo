@@ -1,0 +1,174 @@
+// Integração entre módulos com `test fn` — rodar com:
+//   python ../Burnout/cryoc.py test tests/test_integracao.cryo --backend pyro
+//
+// Os outros testes chamam um módulo de cada vez, com eventos montados à
+// mão e todos na mesma pasta. Aqui é como no emp.exe: o registro inicia
+// todos os módulos do catálogo, cada um na SUA pasta, as requisições
+// passam por `despachar` e os eventos são os que os módulos publicam.
+
+import "../src/nucleo/contrato.cryo"                     as k;
+import "../src/nucleo/persist.cryo"                      as db;
+import "../src/nucleo/registro.cryo"                     as reg;
+import "../src/modulos/catalogo.cryo"                    as catalogo;
+import "../src/modulos/producao/producao.cryo"           as producao;
+import "../src/modulos/arquivamento/arquivamento.cryo"   as arquivamento;
+import "../src/modulos/manutencao/manutencao.cryo"       as manutencao;
+
+const string DIR = "build/test_integracao";
+bool _no_ar = false;
+
+fn _iniciar(fn(string)->bool f, string dir) -> bool ={ return f(dir); }
+
+fn _limpar(string dir) ={
+    for (string nome in list_dir(dir)) {
+        if (ends_with(nome, ".json")) { delete_file(dir + "/" + nome); }
+    }
+}
+
+fn _req(string metodo, string caminho, string query, string corpo) -> k::Resposta ={
+    k::Resposta r = reg::despachar(caminho, k::Requisicao {
+        metodo: metodo, rota: "", query: query, corpo: corpo, usuario: "ana", perfil: "admin"
+    });
+    reg::drenar_eventos(1000);
+    return r;
+}
+
+fn _post(string caminho, string query, string corpo) -> k::Resposta ={
+    k::Resposta r = _req("POST", caminho, query, corpo);
+    assert(r.status < 300, caminho + " -> " + to_string(r.status) + " " + r.corpo);
+    return r;
+}
+
+fn _get(string caminho, string query) -> string ={
+    k::Resposta r = _req("GET", caminho, query, "");
+    assert(r.status == 200, caminho + " -> " + to_string(r.status) + " " + r.corpo);
+    return r.corpo;
+}
+
+// Sobe o sistema uma vez; os testes seguintes usam o mesmo estado.
+fn _subir() ={
+    if (_no_ar) { return; }
+    _no_ar = true;
+    if (!is_dir("build")) { make_dir("build"); }
+    if (!is_dir(DIR)) { make_dir(DIR); }
+    int n = 0;
+    for (k::Modulo m in catalogo::todos()) {
+        if (is_dir(DIR + "/" + m.id)) { _limpar(DIR + "/" + m.id); }
+        assert(len(reg::registrar(m)) == 0, "registrar " + m.id);
+        n = n + 1;
+    }
+    assert(reg::iniciar_todos(DIR) == n, "todos os módulos ativos: " + reg::listar_json());
+
+    _post("/api/cadastros/produtos", "", "codigo=CHAPA&descricao=Chapa&unidade=KG&tipo=MP");
+    _post("/api/cadastros/produtos", "", "codigo=SUP&descricao=Suporte&unidade=UN&tipo=PA");
+    _post("/api/cadastros/estrutura", "", "produto=SUP&componente=CHAPA&quantidade=2");
+    _post("/api/cadastros/postos", "", "codigo=PRENSA&descricao=Prensa&capacidade_h=8");
+    _post("/api/cadastros/postos", "", "codigo=SOLDA&descricao=Solda&capacidade_h=8");
+    _post("/api/estoque/entrada", "", "produto=CHAPA&quantidade=10000");
+    _post("/api/custos/precos_materiais", "", "produto=CHAPA&preco=5");
+    _post("/api/custos/precos_materiais", "", "produto=SUP&preco=45");
+    _post("/api/custos/taxas_postos", "", "posto=PRENSA&taxa_h=80");
+    _post("/api/turnos/operadores", "", "matricula=OP-01&nome=Carlos&turno=TURNO-1&posto_padrao=PRENSA");
+}
+
+fn _op_liberada(string posto, string qtd) -> int ={
+    k::Resposta r = _post("/api/producao/ordens", "", "produto=SUP&quantidade=" + qtd + "&posto=" + posto);
+    producao::OrdemProducao op = json_decode(r.corpo) as producao::OrdemProducao;
+    _post("/api/producao/liberar", "id=" + to_string(op.id), "");
+    return op.id;
+}
+
+test fn apontamento_chega_a_turnos_e_preventiva_uma_vez_so() ={
+    _subir();
+    _post("/api/manutencao/preventivas", "", "posto=PRENSA&titulo=Lubrificar&tipo_gatilho=CICLOS&limite_gatilho=1000");
+    int op = _op_liberada("PRENSA", "50");
+    // Etapa única = última: publica etapa_apontada E producao.apontada.
+    _post("/api/producao/apontar", "id=" + to_string(op), "boa=48&refugo=2&operador=OP-01");
+
+    string m = _get("/api/turnos/operador", "matricula=OP-01");
+    assert(contains(m, "\"pecas_boas\":48"), "operador com 48 boas, não o dobro: " + m);
+    assert(contains(m, "\"pecas_refugo\":2"), "operador com 2 de refugo: " + m);
+    string p = _get("/api/manutencao/preventivas", "posto=PRENSA");
+    assert(contains(p, "\"acumulado_atual\":50"), "50 ciclos, não o dobro: " + p);
+}
+
+test fn conclusao_nao_marca_custo_como_fechado() ={
+    _subir();
+    int op = _op_liberada("PRENSA", "10");
+    _post("/api/producao/apontar", "id=" + to_string(op), "boa=10&refugo=0");
+    assert(producao::ordem(op).status == "CONCLUIDA", "OP concluída");
+    assert(file_exists(DIR + "/custos/fechamentos.json"), "apuração preliminar gravada ao concluir");
+    string a = _get("/api/custos/op", "id=" + to_string(op));
+    assert(contains(a, "\"fechada\":false"), "só /fechar encerra: " + a);
+    _post("/api/custos/fechar", "op=" + to_string(op), "");
+    string b = _get("/api/custos/op", "id=" + to_string(op));
+    assert(contains(b, "\"fechada\":true"), "fechada depois de /fechar: " + b);
+}
+
+test fn relatorios_enxergam_os_outros_modulos() ={
+    _subir();
+    _post("/api/pedidos/clientes", "", "codigo=ACME&nome=Acme");
+    _post("/api/pedidos/pedidos", "", "cliente=ACME&itens=SUP:5&prazo_dias=5");
+    string kpi = _get("/api/relatorios/kpis", "");
+    assert(contains(kpi, "\"total_pedidos\":1"), "pedido no BI: " + kpi);
+    assert(contains(kpi, "\"operadores_cadastrados\":1"), "operador no BI: " + kpi);
+    assert(!contains(kpi, "null"), "nenhum KPI nulo: " + kpi);
+    assert(!contains(kpi, "\"custo_producao_total\":0,"), "custo apurado: " + kpi);
+    assert(contains(_get("/api/relatorios/postos", ""), "\"taxa_horaria\":80"), "taxa do módulo de custos");
+    // 2 peças de refugo a R$ 45 (primeiro teste).
+    assert(contains(_get("/api/relatorios/refugos", ""), "\"custo_estimado_perda\":90"), "preço do módulo de custos");
+}
+
+test fn pulso_de_clp_avanca_a_op() ={
+    _subir();
+    int op = _op_liberada("PRENSA", "20");
+    string q = "&op=" + to_string(op);
+    _post("/api/coleta/pulso", "", "posto=PRENSA&qtd=8&refugo=0" + q);
+    assert(producao::ordem(op).produzido == 8.0, "OP com 8 produzidas");
+    assert(producao::ordem(op).status == "EM_PRODUCAO", "OP em produção");
+    // Contagem de outro posto não vira produção da prensa.
+    k::Resposta r = _post("/api/coleta/pulso", "", "posto=SOLDA&qtd=5" + q);
+    assert(contains(r.corpo, "apontamento_erro"), "recusa informada: " + r.corpo);
+    assert(producao::ordem(op).produzido == 8.0, "OP não mudou");
+    _post("/api/coleta/pulso", "", "posto=PRENSA&qtd=12" + q);
+    assert(producao::ordem(op).status == "CONCLUIDA", "OP concluída pelo CLP");
+}
+
+test fn leitura_critica_abre_parada_que_se_encerra() ={
+    _subir();
+    int op = _op_liberada("SOLDA", "5");
+    string leitura = "dispositivo=TEMP-S&posto=SOLDA&valor=120&unidade=C";
+    _post("/api/coleta/telemetria", "", leitura);
+    _post("/api/coleta/telemetria", "", leitura);
+    manutencao::Parada[] ab = json_decode(_get("/api/manutencao/paradas", "status=ABERTA")) as manutencao::Parada[];
+    assert(len(ab) == 1, "duas leituras críticas, uma parada");
+    assert(ab[0].posto == "SOLDA" && ab[0].categoria == "SEGURANCA", "parada de segurança da SOLDA");
+    k::Resposta r = _req("POST", "/api/producao/apontar", "id=" + to_string(op), "boa=1");
+    assert(r.status == 409, "posto parado não aponta");
+    _post("/api/manutencao/encerrar", "id=" + to_string(ab[0].id), "solucao=Resfriado");
+    _post("/api/producao/apontar", "id=" + to_string(op), "boa=1");
+}
+
+test fn id_de_op_arquivada_nao_se_repete_apos_reinicio() ={
+    _subir();
+    k::Resposta r = _post("/api/producao/ordens", "", "produto=SUP&quantidade=1");
+    producao::OrdemProducao op = json_decode(r.corpo) as producao::OrdemProducao;
+    _post("/api/producao/cancelar", "id=" + to_string(op.id), "");
+    _post("/api/arquivamento/op", "id=" + to_string(op.id), "");
+    // Reinício: cada módulo relê a própria pasta, na ordem do registro.
+    _iniciar(producao::descritor().iniciar, DIR + "/producao");
+    _iniciar(arquivamento::descritor().iniciar, DIR + "/arquivamento");
+    k::Resposta n = _post("/api/producao/ordens", "", "produto=SUP&quantidade=1");
+    producao::OrdemProducao nova = json_decode(n.corpo) as producao::OrdemProducao;
+    assert(nova.id == op.id + 1, "OP nova é " + to_string(nova.id) + ", arquivada era " + to_string(op.id));
+}
+
+test fn autoarquivamento_ao_concluir() ={
+    _subir();
+    _post("/api/arquivamento/config", "", "auto_arquivamento=true&dias_retencao=0");
+    int op = _op_liberada("PRENSA", "3");
+    _post("/api/producao/apontar", "id=" + to_string(op), "boa=3");
+    assert(producao::ordem(op).id == 0, "saiu da base ativa");
+    assert(arquivamento::ordem_arquivada(op).id == op, "está no arquivo");
+    _post("/api/arquivamento/config", "", "auto_arquivamento=false&dias_retencao=30");
+}

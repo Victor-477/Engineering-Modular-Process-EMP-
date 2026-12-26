@@ -106,6 +106,15 @@ fn _r2(number v) -> number ={
     return round(v * 100.0) / 100.0;
 }
 
+// Para outros módulos (relatórios).
+pub fn turno_ativo() -> string ={
+    return _turno_ativo;
+}
+
+pub fn total_operadores() -> int ={
+    return len(keys(_operadores));
+}
+
 fn _ler_turno(string c) -> Turno ={
     return json_decode(_turnos[c]) as Turno;
 }
@@ -212,27 +221,14 @@ fn _processar_apontamento(string op_ref, string posto, number boas, number refug
 }
 
 fn ao_evento(k::Evento e) -> bool ={
+    // Só o evento da etapa: a última etapa publica também
+    // `producao.apontada` com as mesmas peças, e somar os dois dobraria.
     if (e.tipo == "producao.etapa_apontada") {
-        map<string,string> f = form::ler(e.corpo);
-        string operador = form::campo(f, "operador");
-        string posto = upper(form::campo(f, "posto"));
-        number d_boas = form::numero(f, "delta_boas", 0.0);
-        number d_refugo = form::numero(f, "delta_refugo", 0.0);
-        if (d_boas + d_refugo <= 0.0) {
-            d_boas = form::numero(f, "boas", 0.0);
-            d_refugo = form::numero(f, "refugo", 0.0);
-        }
+        map<string,string> f = form::ler(e.dados);
         number t_min = form::numero(f, "tempo_min", 0.0);
         if (t_min <= 0.0) { t_min = 5.0; }
-        _processar_apontamento(operador, posto, d_boas, d_refugo, t_min);
-    }
-    if (e.tipo == "producao.apontada") {
-        map<string,string> f = form::ler(e.corpo);
-        string operador = form::campo(f, "operador");
-        string posto = upper(form::campo(f, "posto"));
-        number boa = form::numero(f, "boa", 0.0);
-        number ref = form::numero(f, "refugo", 0.0);
-        _processar_apontamento(operador, posto, boa, ref, 5.0);
+        _processar_apontamento(form::campo(f, "operador"), upper(form::campo(f, "posto")),
+            form::numero(f, "delta_boas", 0.0), form::numero(f, "delta_refugo", 0.0), t_min);
     }
     return true;
 }
@@ -449,7 +445,7 @@ pub fn descritor() -> k::Modulo ={
         contrato: 1,
         prefixo: "/api/turnos",
         depende: ["cadastros"],
-        assina: ["producao.etapa_apontada", "producao.apontada"],
+        assina: ["producao.etapa_apontada"],
         perfis_escrita: ["admin", "pcp", "manutencao", "operador"],
         iniciar: iniciar,
         rotear: rotear,

@@ -10,8 +10,8 @@
 //  2. MANUTENÇÃO PREVENTIVA:
 //     Planos de manutenção preventiva baseados em HORAS de operação ou
 //     CICLOS de produção (peças fabricadas).
-//     Assina `producao.etapa_apontada` e `producao.apontada` para
-//     acumular o desgaste de cada posto.
+//     Assina `producao.etapa_apontada` para acumular o desgaste de cada
+//     posto, e `coleta.alerta_critico` para abrir a parada de segurança.
 //     Alerta antecipadamente (85% do limite) e publica
 //     `manutencao.preventiva_vencida` ao atingir 100%.
 //     Permite execução com histórico de manutenções e reset de contador.
@@ -90,7 +90,7 @@ fn _ler_plano(string id) -> PlanoPreventiva ={
 }
 
 fn _categoria_valida(string c) -> bool ={
-    return index_of(["MECANICA", "ELETRICA", "SETUP", "FALTA_MATERIAL", "QUALIDADE", "OUTROS"], c) >= 0;
+    return index_of(["MECANICA", "ELETRICA", "SETUP", "FALTA_MATERIAL", "QUALIDADE", "SEGURANCA", "OUTROS"], c) >= 0;
 }
 
 // id da parada aberta do posto, ou "".
@@ -200,28 +200,29 @@ fn _processar_desgaste(string posto, number ciclos, number horas) ={
 }
 
 fn ao_evento(k::Evento e) -> bool ={
+    map<string,string> f = form::ler(e.dados);
+    string posto = upper(form::campo(f, "posto"));
+    // Só o evento da etapa conta desgaste. A última etapa publica também
+    // `producao.apontada` com as mesmas peças: somar os dois dobraria.
     if (e.tipo == "producao.etapa_apontada") {
-        map<string,string> f = form::ler(e.corpo);
-        string posto = upper(form::campo(f, "posto"));
-        number d_boas = form::numero(f, "delta_boas", 0.0);
-        number d_ref = form::numero(f, "delta_refugo", 0.0);
-        number ciclos = d_boas + d_ref;
-        if (ciclos <= 0.0) {
-            ciclos = form::numero(f, "boas", 0.0) + form::numero(f, "refugo", 0.0);
-        }
+        number ciclos = form::numero(f, "delta_boas", 0.0) + form::numero(f, "delta_refugo", 0.0);
         number t_min = form::numero(f, "tempo_min", 0.0);
         if (t_min <= 0.0) { t_min = 5.0; }
-        number horas = (ciclos * t_min) / 60.0;
-        _processar_desgaste(posto, ciclos, horas);
+        _processar_desgaste(posto, ciclos, (ciclos * t_min) / 60.0);
     }
-    if (e.tipo == "producao.apontada") {
-        map<string,string> f = form::ler(e.corpo);
-        string posto = upper(form::campo(f, "posto"));
-        number boa = form::numero(f, "boa", 0.0);
-        number ref = form::numero(f, "refugo", 0.0);
-        number ciclos = boa + ref;
-        number horas = (ciclos * 5.0) / 60.0;
-        _processar_desgaste(posto, ciclos, horas);
+    // Intertravamento: leitura crítica de sensor abre uma parada de
+    // verdade, que aparece no painel, sobrevive ao reinício e se encerra
+    // pelo fluxo normal. Uma parada já aberta no posto não é duplicada.
+    if (e.tipo == "coleta.alerta_critico" && cadastros::posto_existe(posto) && len(_aberta_em(posto)) == 0) {
+        Parada p = Parada {
+            id: _proximo, posto: posto, categoria: "SEGURANCA",
+            motivo: form::campo_ou(f, "motivo", "Leitura crítica de sensor"), solucao: "",
+            status: "ABERTA", aberta_por: "coleta", inicio: now_ms(), fim: 0
+        };
+        _proximo = _proximo + 1;
+        _paradas[to_string(p.id)] = json_encode(p);
+        db::salvar(_dir, "paradas", _paradas);
+        _anunciar("maquina.parada", p);
     }
     return true;
 }
@@ -454,7 +455,7 @@ pub fn descritor() -> k::Modulo ={
         contrato: 1,
         prefixo: "/api/manutencao",
         depende: ["cadastros"],
-        assina: ["producao.etapa_apontada", "producao.apontada"],
+        assina: ["producao.etapa_apontada", "coleta.alerta_critico"],
         perfis_escrita: ["admin", "manutencao", "operador"],
         iniciar: iniciar,
         rotear: rotear,

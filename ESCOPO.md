@@ -188,7 +188,7 @@ Catálogo de eventos:
 | `estoque.falta` | estoque | `op`, `componente`, `necessario`, `disponivel` |
 | `estoque.negativo` | estoque | `produto`, `saldo` (do endereço), `endereco`, `saldo_total` |
 | `estoque.abaixo_minimo` | estoque | `produto`, `saldo`, `minimo`, `maximo`, `sugerido`, `tipo`, `endereco` |
-| `maquina.parada` / `maquina.liberada` | manutenção | `parada`, `posto`, `categoria`, `motivo`, `inicio`, `fim`, `minutos` |
+| `maquina.parada` / `maquina.liberada` | manutenção (inclusive a parada `SEGURANCA`, aberta por `coleta.alerta_critico`) | `parada`, `posto`, `categoria`, `motivo`, `inicio`, `fim`, `minutos` |
 | `manutencao.preventiva_vencida` / `_executada` | manutenção | `plano`, `posto`, `tipo`, `ciclos`, `horas` |
 | `indicadores.oee_baixo` | indicadores | `oee`, `limite`, `horas`, `disponibilidade`, `desempenho`, `qualidade` |
 | `mrp.ordens_geradas` | mrp | `quantidade`, `ops` |
@@ -446,6 +446,8 @@ Legenda — **Verificado**: reproduzido durante a construção deste esqueleto.
 | **L-20** | Sem regex, compressão, geração de PDF/XLSX | Código | Validações complexas e relatórios formatados | CSV/JSON; impressão pelo navegador | Baixa |
 | **L-21** | Sem integração com o Service Control Manager do Windows | Código | Não roda como serviço sozinho | NSSM/WinSW | Média |
 | **L-22** | O servidor nativo só escuta **IPv4** (`INADDR_ANY`), e por ser sequencial fica preso nas conexões especulativas que o navegador abre e não usa | Verificado: pelo navegador, `localhost` → 260–320 ms por requisição e 669 ms por atualização do painel; `127.0.0.1` → 12–20 ms e 67 ms. Um curl esperou 2,8 s atrás de uma conexão ociosa do navegador | Painel lento se aberto por `localhost`; picos de espera de até `PYRO_HTTP_TIMEOUT_MS` | Acessar por IP; `PYRO_HTTP_TIMEOUT_MS` 1000–2000 | Média |
+| **L-23** | **Campo inexistente de struct não é erro**: `e.corpo` compila mesmo que `Evento` só tenha `dados`, e literal com campo a mais ou a menos também; em execução o valor é nulo | Verificado em 2026-12-26 (Burnout/Cryo `dev`): 9 acessos assim no EMP, em 5 módulos, com as suítes verdes | Módulos inteiros param de funcionar sem erro nem log | `tools/verificar_campos.py` no `build.ps1` (textual, não segue `a.b.c`) | **Crítica** |
+| **L-24** | O runtime C do `dev` não compila: `pyro_runtime.c:3815` usa `items`, que `RcArray` não tem, e há um inicializador inválido em `:3924` | Verificado em 2026-12-26 com gcc no Linux (`Pyro` 6eb57a0): nem um programa de uma linha gera executável por AOT C | A rota AOT C do `build.ps1` falha com esse `dev` | `cryoc bundle` (VM Go) | Alta |
 
 ## 11. Problemas que podem ocorrer se os recursos não forem criados
 

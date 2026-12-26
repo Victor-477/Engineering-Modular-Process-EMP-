@@ -25,7 +25,6 @@
 // ============================================================
 
 import "../../nucleo/contrato.cryo"  as k;
-import "../../nucleo/persist.cryo"   as db;
 import "../../nucleo/eventos.cryo"   as ev;
 import "../../nucleo/form.cryo"      as form;
 import "../cadastros/cadastros.cryo" as cadastros;
@@ -33,6 +32,7 @@ import "../producao/producao.cryo"   as producao;
 import "../producao/etapas.cryo"     as etp;
 import "../pedidos/pedidos.cryo"     as pedidos;
 import "../custos/custos.cryo"       as custos;
+import "../turnos/turnos.cryo"       as turnos;
 
 pub struct KpisExecutivos {
     int total_pedidos;
@@ -97,8 +97,6 @@ pub struct ExportacaoCsv {
     string csv_completo;
 }
 
-string _dir = "";
-
 fn _r1(number v) -> number ={
     return round(v * 10.0) / 10.0;
 }
@@ -110,24 +108,17 @@ fn _r2(number v) -> number ={
 // ── apuração de KPIs Executivos ───────────────────────────
 
 pub fn calcular_kpis() -> KpisExecutivos ={
-    map<string,string> map_pedidos = db::carregar(_dir, "pedidos");
-    map<string,string> map_turnos_cfg = db::carregar(_dir, "config");
-    map<string,string> map_operadores = db::carregar(_dir, "operadores");
-
-    string turno_ativo = "TURNO-1";
-    if (has(map_turnos_cfg, "turno_ativo")) {
-        turno_ativo = map_turnos_cfg["turno_ativo"];
-    }
-
+    // Cada módulo grava na própria pasta: os dados dos outros vêm das
+    // funções públicas deles, nunca dos arquivos.
+    pedidos::Pedido[] lista_pedidos = pedidos::todos_pedidos();
     int agora = now_ms();
 
-    int total_peds = len(keys(map_pedidos));
+    int total_peds = len(lista_pedidos);
     int peds_expedidos = 0;
     int peds_atrasados = 0;
     int peds_no_prazo = 0;
 
-    for (string chave in keys(map_pedidos)) {
-        pedidos::Pedido p = json_decode(map_pedidos[chave]) as pedidos::Pedido;
+    for (pedidos::Pedido p in lista_pedidos) {
         if (p.status == "EXPEDIDO") {
             peds_expedidos = peds_expedidos + 1;
             if (p.expedido_em <= p.entrega_prevista || p.entrega_prevista <= 0) {
@@ -181,6 +172,11 @@ pub fn calcular_kpis() -> KpisExecutivos ={
 
     custos::ResumoCustos rc = custos::resumo_custos();
 
+    number desvio_pct = 0.0;
+    if (rc.total_padrao > 0.0) {
+        desvio_pct = _r2((rc.total_desvio * 100.0) / rc.total_padrao);
+    }
+
     string alerta = "";
     if (otif_pct < 85.0 && total_peds > 0) {
         alerta = "ALERTA: OTIF (" + to_string(otif_pct) + "%) abaixo da meta de 85%!";
@@ -205,12 +201,12 @@ pub fn calcular_kpis() -> KpisExecutivos ={
         pecas_boas_total: boas_total,
         pecas_refugo_total: refugo_total,
         taxa_refugo_global_pct: taxa_refugo,
-        custo_producao_total: rc.custo_total_real,
-        desvio_custo_total: rc.desvio_total,
-        taxa_desvio_pct: rc.desvio_pct,
-        operadores_cadastrados: len(keys(map_operadores)),
+        custo_producao_total: rc.total_real,
+        desvio_custo_total: rc.total_desvio,
+        taxa_desvio_pct: desvio_pct,
+        operadores_cadastrados: turnos::total_operadores(),
         postos_cadastrados: len(postos),
-        turno_ativo: turno_ativo,
+        turno_ativo: turnos::turno_ativo(),
         alerta_critico: alerta
     };
 }
@@ -219,7 +215,6 @@ pub fn calcular_kpis() -> KpisExecutivos ={
 
 pub fn relatorio_postos() -> DesempenhoPosto[] ={
     string[] postos = cadastros::postos_codigos();
-    map<string,string> map_taxas = db::carregar(_dir, "taxas_postos");
 
     producao::OrdemProducao[] ordens = producao::todas_ordens();
     DesempenhoPosto[] resultado = [];
@@ -227,11 +222,7 @@ pub fn relatorio_postos() -> DesempenhoPosto[] ={
     for (int p_idx = 0; p_idx < len(postos); p_idx = p_idx + 1) {
         string p_cod = postos[p_idx];
 
-        number taxa_h = 75.0; // padrão se não configurado
-        if (has(map_taxas, p_cod)) {
-            custos::TaxaPosto tp = json_decode(map_taxas[p_cod]) as custos::TaxaPosto;
-            taxa_h = tp.taxa_h;
-        }
+        number taxa_h = custos::taxa(p_cod);
 
         int ops_cont = 0;
         number boas_posto = 0.0;
@@ -301,13 +292,11 @@ pub fn relatorio_postos() -> DesempenhoPosto[] ={
 // ── relatório de nível de serviço e OTIF de pedidos ───────
 
 pub fn relatorio_pedidos_otif() -> AnaliseOtifPedido[] ={
-    map<string,string> map_pedidos = db::carregar(_dir, "pedidos");
     int agora = now_ms();
 
     AnaliseOtifPedido[] resultado = [];
 
-    for (string chave in keys(map_pedidos)) {
-        pedidos::Pedido p = json_decode(map_pedidos[chave]) as pedidos::Pedido;
+    for (pedidos::Pedido p in pedidos::todos_pedidos()) {
 
         string sit = "EM_DIA";
         number dias = 0.0;
@@ -355,7 +344,6 @@ pub fn relatorio_pedidos_otif() -> AnaliseOtifPedido[] ={
 
 pub fn relatorio_refugos() -> AnalisePerdaRefugo[] ={
     producao::OrdemProducao[] ordens = producao::todas_ordens();
-    map<string,string> map_precos = db::carregar(_dir, "precos_materiais");
 
     map<string,number> boas_map = {};
     map<string,number> ref_map = {};
@@ -396,13 +384,7 @@ pub fn relatorio_refugos() -> AnalisePerdaRefugo[] ={
             tx = _r2((r * 100.0) / tot);
         }
 
-        number preco_un = 25.0; // custo base de referência
-        if (has(map_precos, prod)) {
-            custos::PrecoMaterial pm = json_decode(map_precos[prod]) as custos::PrecoMaterial;
-            preco_un = pm.preco_unitario;
-        }
-
-        number perda_rs = _r2(r * preco_un);
+        number perda_rs = _r2(r * custos::preco(prod));
 
         AnalisePerdaRefugo item = AnalisePerdaRefugo {
             produto: prod,
@@ -491,7 +473,6 @@ pub fn gerar_csv(string tipo) -> ExportacaoCsv ={
 // ── rotas HTTP do módulo ──────────────────────────────────
 
 fn iniciar(string dir) -> bool ={
-    _dir = dir;
     return true;
 }
 
@@ -559,7 +540,7 @@ pub fn descritor() -> k::Modulo ={
         versao: "1.0.0",
         contrato: 1,
         prefixo: "/api/relatorios",
-        depende: ["cadastros"],
+        depende: ["cadastros", "producao", "pedidos", "custos", "turnos"],
         assina: ["pedido.expedido", "producao.apontada", "custos.op_fechada"],
         perfis_escrita: ["admin", "pcp", "diretoria"],
         iniciar: iniciar,
