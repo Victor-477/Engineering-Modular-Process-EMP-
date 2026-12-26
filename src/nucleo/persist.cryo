@@ -1,37 +1,167 @@
 // ============================================================
-//  persist.cryo — repositório de coleções em JSON
+//  persist.cryo — coleções gravadas em SQLite
 //
-//  Cada coleção é UM arquivo `<dir>/<colecao>.json` contendo um
-//  objeto id -> registro (o registro é JSON serializado como
-//  string). Toda gravação é atômica (write_file_atomic): uma queda
-//  de energia no meio da escrita deixa o arquivo anterior intacto.
+//  Um banco por processo (dados/emp.db). Cada coleção é um conjunto
+//  chave -> registro JSON na tabela `registros`; os módulos mantêm a
+//  coleção em memória e mandam para cá o que mudou:
+//    gravar/apagar   uma chave         (o normal)
+//    salvar          a coleção inteira (só as diferenças vão ao disco)
 //
-//  Limites honestos (ver ESCOPO.md, L-02): não há banco de dados na
-//  linguagem. Cada `salvar` regrava a coleção inteira — O(n) por
-//  escrita — e não há transação entre duas coleções. Adequado para
-//  milhares de registros por coleção, não para milhões.
+//  Transação: a primeira gravação abre uma, e quem atende a requisição
+//  fecha com confirmar() ou desfazer(). Assim uma requisição e tudo o
+//  que os eventos dela provocaram entram juntos ou não entram. Erro de
+//  gravação é exceção: sobe até o laço do servidor, que desfaz.
+//
+//  O banco fica travado enquanto o processo vive: uma segunda instância
+//  sobre os mesmos dados é recusada ao abrir. Para copiar com o sistema
+//  no ar, use copiar() (POST /api/sistema/backup), não o Explorer.
+//
+//  Migração: na primeira vez que uma coleção é carregada, o antigo
+//  `<dir>/<colecao>.json` é importado. O arquivo fica onde está, como
+//  cópia do que havia, e não é mais lido nem atualizado.
 // ============================================================
 
-pub fn caminho(string dir, string colecao) -> string ={
+int _h = 0;
+string _base = "";
+bool _aberta = false;       // há transação em andamento
+
+pub fn abrir(string arquivo) ={
+    if (_h > 0) { fechar(); }
+    int h = 0;
+    try {
+        h = db_open(arquivo);
+    } catch (string e) {
+        if (contains(e, "locked")) { throw("persist: " + arquivo + " já está aberto por outro EMP; feche-o ou use outro ERP_DADOS"); }
+        throw(e);
+    }
+    db_query(h, "PRAGMA locking_mode=EXCLUSIVE", []);
+    db_query(h, "PRAGMA journal_mode=WAL", []);
+    // FULL: um commit confirmado sobrevive a queda de energia.
+    db_exec(h, "PRAGMA synchronous=FULL", []);
+    db_exec(h, "BEGIN IMMEDIATE", []);
+    db_exec(h, "CREATE TABLE IF NOT EXISTS registros(modulo TEXT NOT NULL, colecao TEXT NOT NULL, chave TEXT NOT NULL, valor TEXT NOT NULL, PRIMARY KEY(modulo, colecao, chave)) WITHOUT ROWID", []);
+    // Coleções que já existem, mesmo vazias: não se importa duas vezes.
+    db_exec(h, "CREATE TABLE IF NOT EXISTS colecoes(modulo TEXT NOT NULL, colecao TEXT NOT NULL, desde INTEGER NOT NULL, PRIMARY KEY(modulo, colecao)) WITHOUT ROWID", []);
+    db_exec(h, "CREATE TABLE IF NOT EXISTS auditoria(id INTEGER PRIMARY KEY, ts INTEGER NOT NULL, usuario TEXT NOT NULL, acao TEXT NOT NULL, detalhe TEXT NOT NULL)", []);
+    db_exec(h, "COMMIT", []);
+    _h = h;
+    _aberta = false;
+    string[] partes = split(replace(arquivo, "\\", "/"), "/");
+    _base = join(partes[0..len(partes) - 1], "/");
+}
+
+pub fn fechar() ={
+    if (_h > 0) { db_close(_h); }
+    _h = 0;
+    _aberta = false;
+}
+
+fn _banco() -> int ={
+    if (_h == 0) { throw("persist: chame abrir() antes de usar os dados"); }
+    return _h;
+}
+
+// ── transação ─────────────────────────────────────────────
+
+fn _escrever(string sql, string[] valores) -> int ={
+    int h = _banco();
+    if (!_aberta) {
+        db_exec(h, "BEGIN IMMEDIATE", []);
+        _aberta = true;
+    }
+    return db_exec(h, sql, valores);
+}
+
+// Há gravações ainda não confirmadas?
+pub fn pendente() -> bool ={
+    return _aberta;
+}
+
+pub fn confirmar() ={
+    if (!_aberta) { return; }
+    db_exec(_banco(), "COMMIT", []);
+    _aberta = false;
+}
+
+// Volta o banco ao último confirmar(). O que os módulos têm em memória
+// fica adiantado: quem chama precisa recarregá-los.
+pub fn desfazer() ={
+    if (!_aberta) { return; }
+    _aberta = false;
+    // Num disco cheio o SQLite já pode ter desfeito sozinho.
+    try { db_exec(_banco(), "ROLLBACK", []); } catch (string e) { print("  persist: " + e); }
+}
+
+// ── coleções ──────────────────────────────────────────────
+
+fn _modulo(string dir) -> string ={
+    if (len(_base) > 0 && starts_with(dir, _base + "/")) { return dir[len(_base) + 1..]; }
+    return dir;
+}
+
+fn _registrada(string dir, string colecao) -> bool ={
+    return len(db_query(_banco(), "SELECT 1 FROM colecoes WHERE modulo=? AND colecao=?", [_modulo(dir), colecao])) > 0;
+}
+
+fn _registrar(string dir, string colecao) ={
+    _escrever("INSERT OR IGNORE INTO colecoes VALUES(?,?,?)", [_modulo(dir), colecao, to_string(now_ms())]);
+}
+
+// Arquivo da versão em JSON, de onde a coleção é importada.
+pub fn caminho_antigo(string dir, string colecao) -> string ={
     return dir + "/" + colecao + ".json";
 }
 
-pub fn carregar(string dir, string colecao) -> map<string,string> ={
-    string arq = caminho(dir, colecao);
-    if (!file_exists(arq)) {
-        map<string,string> vazio = {};
-        return vazio;
-    }
-    string bruto = trim(read_file(arq));
-    if (len(bruto) == 0) {
-        map<string,string> vazio = {};
-        return vazio;
-    }
-    return json_decode(bruto) as map<string,string>;
+// A coleção já foi gravada alguma vez, aqui ou no formato antigo?
+pub fn existe(string dir, string colecao) -> bool ={
+    return _registrada(dir, colecao) || file_exists(caminho_antigo(dir, colecao));
 }
 
+fn _importar(string dir, string colecao) ={
+    string arq = caminho_antigo(dir, colecao);
+    if (_registrada(dir, colecao) || !file_exists(arq)) { return; }
+    string bruto = trim(read_file(arq));
+    if (len(bruto) > 0) {
+        // Pelo SQLite: o json_valid da linguagem leva minutos num arquivo de 10 MB.
+        if (db_query(_banco(), "SELECT CASE WHEN json_valid(?1) THEN json_type(?1) ELSE '' END AS t", [bruto])[0]["t"] != "object") { throw("persist: " + arq + " está corrompido; restaure uma cópia ou tire-o da pasta"); }
+        salvar(dir, colecao, json_decode(bruto) as map<string,string>);
+    }
+    _registrar(dir, colecao);
+    print("  importado para o banco: " + arq);
+}
+
+pub fn carregar(string dir, string colecao) -> map<string,string> ={
+    _importar(dir, colecao);
+    map<string,string> dados = {};
+    for (map<string,string> l in db_query(_banco(), "SELECT chave, valor FROM registros WHERE modulo=? AND colecao=?", [_modulo(dir), colecao])) {
+        dados[l["chave"]] = l["valor"];
+    }
+    return dados;
+}
+
+pub fn gravar(string dir, string colecao, string chave, string valor) -> bool ={
+    _registrar(dir, colecao);
+    _escrever("INSERT INTO registros VALUES(?,?,?,?) ON CONFLICT DO UPDATE SET valor=excluded.valor",
+        [_modulo(dir), colecao, chave, valor]);
+    return true;
+}
+
+pub fn apagar(string dir, string colecao, string chave) -> bool ={
+    _escrever("DELETE FROM registros WHERE modulo=? AND colecao=? AND chave=?", [_modulo(dir), colecao, chave]);
+    return true;
+}
+
+// A coleção inteira: percorre tudo, mas só escreve o que mudou. Para
+// uma chave só, gravar() não depende do tamanho da coleção.
 pub fn salvar(string dir, string colecao, map<string,string> dados) -> bool ={
-    return write_file_atomic(caminho(dir, colecao), json_encode(dados));
+    string m = _modulo(dir);
+    string tudo = json_encode(dados);
+    _registrar(dir, colecao);
+    _escrever("DELETE FROM registros WHERE modulo=? AND colecao=? AND chave NOT IN (SELECT key FROM json_each(?))",
+        [m, colecao, tudo]);
+    _escrever("INSERT INTO registros SELECT ?, ?, key, value FROM json_each(?) WHERE true ON CONFLICT DO UPDATE SET valor=excluded.valor WHERE valor IS NOT excluded.valor",
+        [m, colecao, tudo]);
+    return true;
 }
 
 // Maior id numérico já usado, para que ids continuem subindo após
@@ -43,4 +173,23 @@ pub fn maior_id(map<string,string> dados) -> int ={
         if (n > topo) { topo = n; }
     }
     return topo;
+}
+
+// ── auditoria e cópia ─────────────────────────────────────
+
+pub fn auditar(string usuario, string acao, string detalhe) ={
+    _escrever("INSERT INTO auditoria(ts, usuario, acao, detalhe) VALUES(?,?,?,?)",
+        [to_string(now_ms()), usuario, acao, detalhe]);
+}
+
+// Da mais nova para a mais velha; antes = id a partir do qual continuar.
+pub fn auditoria(int limite, int antes) -> map<string,string>[] ={
+    return db_query(_banco(), "SELECT id, ts, usuario, acao, detalhe FROM auditoria WHERE ?1 = '0' OR id < CAST(?1 AS INTEGER) ORDER BY id DESC LIMIT CAST(?2 AS INTEGER)",
+        [to_string(antes), to_string(limite)]);
+}
+
+// Cópia íntegra com o sistema no ar. `destino` não pode existir.
+pub fn copiar(string destino) ={
+    confirmar();            // VACUUM não roda dentro de transação
+    db_exec(_banco(), "VACUUM INTO ?", [destino]);
 }

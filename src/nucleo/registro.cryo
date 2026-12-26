@@ -13,6 +13,7 @@ import "contrato.cryo" as k;
 import "eventos.cryo"  as ev;
 
 k::Modulo[] _mods = [];
+string[] _ordem = [];                // ids ativos, na ordem em que subiram
 map<string,string> _estado = {};     // id -> "registrado" | "ativo" | "falhou: ..."
 
 fn _chamar_iniciar(fn(string)->bool f, string dir) -> bool ={
@@ -66,10 +67,9 @@ pub fn iniciar_todos(string dir_dados) -> int ={
                 if (!_ativo(d)) { pronto = false; }
             }
             if (!pronto) { continue; }
-            string dir = dir_dados + "/" + m.id;
-            if (!is_dir(dir)) { make_dir(dir); }
-            if (_chamar_iniciar(m.iniciar, dir)) {
+            if (_chamar_iniciar(m.iniciar, dir_dados + "/" + m.id)) {
                 _estado[m.id] = "ativo";
+                _ordem = concat(_ordem, [m.id]);
                 ativos = ativos + 1;
             } else {
                 _estado[m.id] = "falhou: iniciar() retornou false";
@@ -83,6 +83,17 @@ pub fn iniciar_todos(string dir_dados) -> int ={
         }
     }
     return ativos;
+}
+
+// Relê do banco tudo o que os módulos têm em memória, depois de uma
+// gravação desfeita.
+pub fn recarregar(string dir_dados) ={
+    ev::descartar();
+    for (string id in _ordem) {
+        for (k::Modulo m in _mods) {
+            if (m.id == id) { _chamar_iniciar(m.iniciar, dir_dados + "/" + m.id); }
+        }
+    }
 }
 
 // ── roteamento ────────────────────────────────────────────

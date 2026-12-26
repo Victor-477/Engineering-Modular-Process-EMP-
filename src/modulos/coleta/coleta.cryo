@@ -104,7 +104,7 @@ fn _obter_contador(string posto) -> ContadorPosto ={
 
 fn _salvar_contador(ContadorPosto cp) ={
     _contadores[cp.posto] = json_encode(cp);
-    db::salvar(_dir, "contadores", _contadores);
+    db::gravar(_dir, "contadores", cp.posto, _contadores[cp.posto]);
 }
 
 // ── inicialização e dados padrão ──────────────────────────
@@ -195,7 +195,7 @@ pub fn salvar_dispositivo(k::Requisicao r) -> k::Resposta ={
     };
 
     _dispositivos[codigo] = json_encode(d);
-    db::salvar(_dir, "dispositivos", _dispositivos);
+    db::gravar(_dir, "dispositivos", codigo, _dispositivos[codigo]);
     return k::criado(json_encode(d));
 }
 
@@ -325,7 +325,7 @@ pub fn registrar_telemetria(k::Requisicao r) -> k::Resposta ={
         // Mantém últimas 100 leituras para não estourar memória
         string menor = "999999999";
         for (string k_id in keys(_leituras)) {
-            if (parse_int(k_id) ?? 0 < parse_int(menor) ?? 999999999) {
+            if ((parse_int(k_id) ?? 0) < (parse_int(menor) ?? 999999999)) {
                 menor = k_id;
             }
         }

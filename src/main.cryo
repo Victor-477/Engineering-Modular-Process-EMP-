@@ -6,11 +6,15 @@
 //    2. registra os módulos internos (modulos/catalogo.cryo)
 //    3. descobre os módulos externos (plugins/*.json)
 //    4. inicia tudo em ordem de dependência
-//    5. laço: aceita -> autentica -> despacha -> responde -> drena eventos
+//    5. laço: aceita -> autentica -> despacha -> drena eventos ->
+//       confirma no banco -> responde
+//
+//  Cada requisição é uma transação com tudo o que os eventos dela
+//  provocaram, e a resposta só sai depois do commit: um 200 está no disco.
 //
 //  Configuração:
 //    ERP_PORTA      (8080)
-//    ERP_DADOS      (dados)       diretório de dados
+//    ERP_DADOS      (dados)       diretório de dados (banco em <dados>/emp.db)
 //    ERP_PLUGINS    (plugins)     diretório de manifestos de plugins
 //    ERP_TOKENS     ("")          tokens de integração: "token:usuario:perfil,..."
 //                                 ou "sha256:<hash>:usuario:perfil,..."
@@ -27,19 +31,29 @@ import "nucleo/registro.cryo"  as reg;
 import "nucleo/eventos.cryo"   as ev;
 import "nucleo/usuarios.cryo"  as usuarios;
 import "nucleo/seguranca.cryo" as seg;
-import "nucleo/auditoria.cryo" as audit;
+import "nucleo/persist.cryo"   as db;
 import "nucleo/form.cryo"      as form;
 import "nucleo/plugins.cryo"   as plugins;
 import "nucleo/painel.cryo"    as painel;
 import "nucleo/terminal.cryo"  as terminal;
 import "modulos/catalogo.cryo" as catalogo;
 
-const string VERSAO = "0.3.0";
+const string VERSAO = "0.4.0";
 
 fn cfg(string nome, string padrao) -> string ={
     string v = env(nome);
     if (len(v) == 0) { return padrao; }
     return v;
+}
+
+string dir_dados = cfg("ERP_DADOS", "dados");
+
+fn _backup() -> k::Resposta ={
+    string dir = dir_dados + "/backup";
+    if (!is_dir(dir)) { make_dir(dir); }
+    string destino = dir + "/emp-" + to_string(now_ms()) + ".db";
+    db::copiar(destino);
+    return k::criado("{\"arquivo\":" + json_encode(destino) + ",\"bytes\":" + to_string(file_size(destino)) + "}");
 }
 
 // ── rotas do próprio núcleo (/api/sistema) ────────────────
@@ -54,6 +68,12 @@ fn sistema(string path, k::Requisicao r, string token) -> k::Resposta ={
     }
     if (path == "/api/sistema/usuarios" || starts_with(path, "/api/sistema/usuarios/")) {
         return usuarios::rotear(path[len("/api/sistema")..], r);
+    }
+    if (path == "/api/sistema/auditoria" || path == "/api/sistema/backup") {
+        if (r.perfil != "admin") { return k::erro(403, "só admin acessa " + path); }
+        if (path == "/api/sistema/backup") { return r.metodo == "POST" ? _backup() : k::nao_encontrado(); }
+        int n = parse_int(k::param(r, "n")) ?? 100;
+        return k::ok(json_encode(db::auditoria(clamp(n, 1, 1000), parse_int(k::param(r, "antes")) ?? 0)));
     }
     if (path == "/api/sistema/saude") {
         return k::ok("{\"status\":\"ok\",\"versao\":" + json_encode(VERSAO)
@@ -82,12 +102,11 @@ fn html(string corpo) -> k::Resposta ={
 
 fn entrar(string corpo) -> k::Resposta ={
     k::Resposta resp = usuarios::entrar(corpo, now_ms());
-    // O login vai para uma trilha separada por tabulação: json_encode tira
-    // quebras de linha e tabulações de quem tentar forjar um registro.
+    // json_encode: quem digita o login não consegue forjar outro usuário na trilha.
     string login = form::campo(form::ler(corpo), "usuario");
     if (len(login) > 40) { login = login[0..40]; }
     string acao = resp.status == 200 ? "LOGIN" : "LOGIN RECUSADO";
-    audit::registrar(json_encode(login), acao, to_string(resp.status));
+    db::auditar(json_encode(login), acao, to_string(resp.status));
     return resp;
 }
 
@@ -123,7 +142,28 @@ fn atender(map<string,string> req) -> k::Resposta ={
         resp = reg::despachar(path, r);
     }
     if (!k::eh_leitura(r) && resp.status < 300) {
-        audit::registrar(r.usuario, r.metodo + " " + path, r.query);
+        db::auditar(r.usuario, r.metodo + " " + path, r.query);
+    }
+    return resp;
+}
+
+// Atende e grava, ou não deixa rastro. Uma falha no meio (disco cheio,
+// erro num módulo) desfaz o que a requisição e seus eventos já fizeram,
+// no banco e na memória, em vez de deixar OP e estoque divergentes.
+fn processar(map<string,string> req) -> k::Resposta ={
+    k::Resposta resp = k::erro(500, "falha ao gravar: nada desta operação foi salvo");
+    try {
+        k::Resposta r = atender(req);
+        reg::drenar_eventos(1000);
+        db::confirmar();
+        resp = r;
+    } catch (string e) {
+        print("  FALHA em " + req["method"] + " " + req["path"] + ": " + e);
+        db::desfazer();
+        usuarios::recarregar();
+        reg::recarregar(dir_dados);
+        reg::drenar_eventos(1000);
+        db::confirmar();
     }
     return resp;
 }
@@ -131,11 +171,10 @@ fn atender(map<string,string> req) -> k::Resposta ={
 // ── inicialização ─────────────────────────────────────────
 
 int porta = parse_int(cfg("ERP_PORTA", "8080")) ?? 8080;
-string dir_dados = cfg("ERP_DADOS", "dados");
 string dir_plugins = cfg("ERP_PLUGINS", "plugins");
 
 if (!is_dir(dir_dados)) { make_dir(dir_dados); }
-audit::abrir(dir_dados + "/auditoria", 20);
+db::abrir(dir_dados + "/emp.db");
 usuarios::abrir(dir_dados + "/sistema", parse_int(cfg("ERP_SESSAO_HORAS", "12")) ?? 12);
 int n_tokens = seg::configurar(env("ERP_TOKENS"));
 
@@ -152,6 +191,7 @@ int ativos = reg::iniciar_todos(dir_dados);
 // Entrega já o que os módulos publicaram ao iniciar (ex.: manutenção
 // reanuncia paradas abertas), antes da primeira requisição.
 reg::drenar_eventos(1000);
+db::confirmar();
 print("  módulos ativos: " + to_string(ativos) + " de " + to_string(reg::total()));
 if (seg::modo_aberto()) {
     print("  ATENÇÃO: nenhum usuário nem ERP_TOKENS — modo desenvolvimento, sem autenticação");
@@ -169,9 +209,8 @@ if (!http_listen(porta)) {
     while (true) {
         map<string,string> req = http_accept();
         if (len(req["method"]) > 0) {
-            k::Resposta resp = atender(req);
+            k::Resposta resp = processar(req);
             http_respond(resp.status, resp.tipo, resp.corpo);
-            reg::drenar_eventos(1000);
         }
     }
 }

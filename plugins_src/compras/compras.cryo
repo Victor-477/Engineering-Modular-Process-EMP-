@@ -69,7 +69,7 @@ fn _ler_pedido(string sid) -> PedidoCompra ={
 fn _gravar_pedido(PedidoCompra p) -> string ={
     string json_ped = json_encode(p);
     _pedidos[to_string(p.id)] = json_ped;
-    db::salvar(_dir, "pedidos", _pedidos);
+    db::gravar(_dir, "pedidos", to_string(p.id), _pedidos[to_string(p.id)]);
     return json_ped;
 }
 
@@ -94,7 +94,7 @@ fn _salvar_fornecedor(map<string,string> f) -> string ={
         + ",\"telefone\":" + json_encode(form::campo(f, "telefone"))
         + ",\"prazo_dias\":" + to_string(prazo) + "}";
     _fornecedores[codigo] = json_forn;
-    db::salvar(_dir, "fornecedores", _fornecedores);
+    db::gravar(_dir, "fornecedores", codigo, _fornecedores[codigo]);
     return _resp(201, json_forn);
 }
 
@@ -206,7 +206,7 @@ fn _evento(map<string,string> e) -> string ={
             + ",\"quantidade\":" + to_string(qtd)
             + ",\"motivo\":" + json_encode(tipo)
             + ",\"ts\":" + to_string(now_ms()) + "}";
-        db::salvar(_dir, "sugestoes", _sugestoes);
+        db::gravar(_dir, "sugestoes", id, _sugestoes[id]);
     }
 
     // O estoque recusou um item recebido (produto inexistente ou fração
@@ -224,6 +224,31 @@ fn _evento(map<string,string> e) -> string ={
     return "ok";
 }
 
+// ── gravação ──────────────────────────────────────────────
+
+fn _carregar() ={
+    _fornecedores = db::carregar(_dir, "fornecedores");
+    _pedidos = db::carregar(_dir, "pedidos");
+    _sugestoes = db::carregar(_dir, "sugestoes");
+    _prox_pedido = db::maior_id(_pedidos) + 1;
+    _prox_sugestao = db::maior_id(_sugestoes) + 1;
+}
+
+// Uma mensagem do núcleo é uma transação: só responde o que está no disco.
+fn _atender(string rota, map<string,string> f) -> string ={
+    string saida = _resp(500, "{\"erro\":\"compras: falha ao gravar\"}");
+    try {
+        string s = rota == "/req" ? _req(f) : _evento(f);
+        db::confirmar();
+        saida = s;
+    } catch (string e) {
+        print("compras: FALHA em " + rota + ": " + e);
+        db::desfazer();
+        _carregar();
+    }
+    return saida;
+}
+
 // ── servidor HTTP do plugin ───────────────────────────────
 
 string porta = env("COMPRAS_PORTA");
@@ -231,11 +256,9 @@ if (len(porta) == 0) { porta = "8092"; }
 
 if (!is_dir("dados")) { make_dir("dados"); }
 if (!is_dir(_dir)) { make_dir(_dir); }
-_fornecedores = db::carregar(_dir, "fornecedores");
-_pedidos = db::carregar(_dir, "pedidos");
-_sugestoes = db::carregar(_dir, "sugestoes");
-_prox_pedido = db::maior_id(_pedidos) + 1;
-_prox_sugestao = db::maior_id(_sugestoes) + 1;
+db::abrir(_dir + "/compras.db");
+_carregar();
+db::confirmar();
 
 if (!http_listen(parse_int(porta) ?? 8092)) {
     print("compras: porta " + porta + " indisponível");
@@ -248,9 +271,9 @@ if (!http_listen(parse_int(porta) ?? 8092)) {
         if (req["path"] == "/saude") {
             http_respond(200, "text/plain", "ok");
         } else if (req["path"] == "/req" && m == "POST") {
-            http_respond(200, "text/plain", _req(form::ler(req["body"])));
+            http_respond(200, "text/plain", _atender("/req", form::ler(req["body"])));
         } else if (req["path"] == "/evento" && m == "POST") {
-            http_respond(200, "text/plain", _evento(form::ler(req["body"])));
+            http_respond(200, "text/plain", _atender("/evento", form::ler(req["body"])));
         } else {
             http_respond(404, "text/plain", "");
         }

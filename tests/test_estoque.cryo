@@ -9,6 +9,7 @@
 import "../src/nucleo/contrato.cryo"           as k;
 import "../src/nucleo/eventos.cryo"            as ev;
 import "../src/nucleo/persist.cryo"            as db;
+import "apoio.cryo" as apoio;
 import "../src/modulos/cadastros/cadastros.cryo" as cadastros;
 import "../src/modulos/estoque/estoque.cryo"   as estoque;
 import "../src/modulos/estoque/regras.cryo"    as rg;
@@ -101,9 +102,7 @@ fn _preparar(string caso) -> string ={
     if (!is_dir("build/test_estoque")) { make_dir("build/test_estoque"); }
     string dir = "build/test_estoque/" + caso;
     if (!is_dir(dir)) { make_dir(dir); }
-    for (string c in ["saldos", "posicoes", "movimentos", "enderecos", "reposicao", "ops_abertas", "compras_abertas", "produtos", "estrutura", "postos"]) {
-        if (file_exists(db::caminho(dir, c))) { delete_file(db::caminho(dir, c)); }
-    }
+    apoio::limpar(dir);
     map<string,string> prods = {};
     _produto(prods, "PARAF", "MP");
     _produto(prods, "BASE", "SA");

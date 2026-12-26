@@ -1,0 +1,94 @@
+// Persistência em SQLite com `test fn` — rodar com:
+//   python ../Burnout/cryoc.py test tests/test_persist.cryo --backend pyro
+
+import "../src/nucleo/persist.cryo" as db;
+import "apoio.cryo"                 as apoio;
+
+const string DIR = "build/test_persist";
+const string ARQ = "build/test_persist/emp.db";
+
+fn _novo() ={
+    if (!is_dir("build")) { make_dir("build"); }
+    if (!is_dir(DIR)) { make_dir(DIR); }
+    if (!is_dir(DIR + "/estoque")) { make_dir(DIR + "/estoque"); }
+    apoio::limpar(DIR + "/estoque");
+    db::fechar();
+    for (string f in list_dir(DIR)) {
+        if (contains(f, ".db")) { delete_file(DIR + "/" + f); }
+    }
+    db::abrir(ARQ);
+}
+
+fn _saldo(string p) -> string ={
+    map<string,string> m = db::carregar(DIR + "/estoque", "saldos");
+    if (!has(m, p)) { return "-"; }
+    return m[p];
+}
+
+test fn so_o_confirmado_sobrevive() ={
+    _novo();
+    db::gravar(DIR + "/estoque", "saldos", "A", "10");
+    db::confirmar();
+    db::gravar(DIR + "/estoque", "saldos", "A", "7");
+    db::gravar(DIR + "/estoque", "saldos", "B", "3");
+    assert(_saldo("A") == "7" && db::pendente(), "a própria transação enxerga o que gravou");
+    db::desfazer();
+    assert(_saldo("A") == "10" && _saldo("B") == "-", "desfez as duas juntas");
+    // Processo morto no meio: fechar sem confirmar.
+    db::gravar(DIR + "/estoque", "saldos", "A", "1");
+    db::abrir(ARQ);
+    assert(_saldo("A") == "10", "não confirmado não chega ao disco");
+}
+
+test fn salvar_deixa_o_banco_igual_ao_mapa() ={
+    _novo();
+    map<string,string> m = {"A": "1", "B": "aspas \" e 'simples' ção\n{}", "C": "3"};
+    db::salvar(DIR + "/estoque", "saldos", m);
+    remove(m, "A");
+    m["C"] = "4";
+    m["D"] = "";
+    db::salvar(DIR + "/estoque", "saldos", m);
+    db::apagar(DIR + "/estoque", "saldos", "Z");
+    db::confirmar();
+    db::abrir(ARQ);
+    assert(json_encode(db::carregar(DIR + "/estoque", "saldos")) == json_encode(m), "igual, inclusive o removido");
+    // Pasta e nome iguais em outro módulo não se misturam.
+    assert(len(keys(db::carregar(DIR + "/custos", "saldos"))) == 0, "módulos separados");
+}
+
+test fn importa_o_json_antigo_uma_vez() ={
+    _novo();
+    map<string,string> velho = {"PARAF": "950"};
+    string arq = db::caminho_antigo(DIR + "/estoque", "saldos");
+    write_file(arq, json_encode(velho));
+    assert(db::existe(DIR + "/estoque", "saldos"), "existe no formato antigo");
+    assert(_saldo("PARAF") == "950", "importado");
+    db::gravar(DIR + "/estoque", "saldos", "PARAF", "900");
+    db::apagar(DIR + "/estoque", "saldos", "nada");
+    db::confirmar();
+    db::abrir(ARQ);
+    assert(_saldo("PARAF") == "900", "não importa de novo por cima");
+    assert(file_exists(arq), "o arquivo antigo fica como cópia");
+}
+
+test fn json_corrompido_para_tudo_em_vez_de_comecar_vazio() ={
+    _novo();
+    write_file(db::caminho_antigo(DIR + "/estoque", "saldos"), "{\"PARAF\": \"95");
+    bool recusou = false;
+    try { _saldo("PARAF"); } catch (string e) { recusou = contains(e, "corrompido"); }
+    assert(recusou, "recusa");
+}
+
+test fn copia_abre_sozinha_e_trilha_pagina() ={
+    _novo();
+    db::gravar(DIR + "/estoque", "saldos", "A", "10");
+    for (int i in 1..6) { db::auditar("ana", "acao" + to_string(i), "x"); }
+    db::copiar(DIR + "/copia.db");
+    assert(!db::pendente(), "copiar confirma antes");
+    map<string,string>[] t = db::auditoria(2, 0);
+    assert(len(t) == 2 && t[0]["acao"] == "acao5" && t[1]["acao"] == "acao4", "as mais novas primeiro");
+    t = db::auditoria(10, parse_int(t[1]["id"]) ?? 0);
+    assert(len(t) == 3 && t[0]["acao"] == "acao3", "continua de onde parou");
+    db::abrir(DIR + "/copia.db");
+    assert(_saldo("A") == "10" && len(db::auditoria(10, 0)) == 5, "a cópia tem tudo");
+}

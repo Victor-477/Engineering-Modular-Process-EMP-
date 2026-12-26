@@ -6,6 +6,7 @@
 // cadastros, roteiros, produção, estoque e pedidos — num diretório de
 // dados novo em build/, com os eventos drenados como no servidor.
 
+import "apoio.cryo" as apoio;
 import "../src/nucleo/contrato.cryo"           as k;
 import "../src/nucleo/registro.cryo"           as reg;
 import "../src/modulos/cadastros/cadastros.cryo" as cadastros;
@@ -104,6 +105,7 @@ test fn fluxo_pedido_completo() ={
     make_dir(dir);
     // Uma OP gravada na fase 1 (sem `origem`) precisa continuar legível.
     make_dir(dir + "/producao");
+    apoio::limpar(dir);
     string legado = "{\"id\":1,\"produto\":\"PA-1\",\"quantidade\":4,\"produzido\":0,\"refugo\":0,"
         + "\"status\":\"PLANEJADA\",\"posto\":\"\",\"criada_em\":1,\"atualizada_em\":1}";
     map<string,string> ordens = {};

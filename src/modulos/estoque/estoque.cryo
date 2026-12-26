@@ -110,7 +110,7 @@ fn _apontar_op(map<string,string> d) ={
     number feito = 0.0;
     if (len(partes) >= 3) { feito = parse_number(partes[2]) ?? 0.0; }
     _ops_abertas[id] = partes[0] + ":" + partes[1] + ":" + to_string(feito + boa);
-    db::salvar(_dir, "ops_abertas", _ops_abertas);
+    db::gravar(_dir, "ops_abertas", id, _ops_abertas[id]);
 }
 
 fn _endereco_existe(string codigo) -> bool ={
@@ -139,10 +139,8 @@ fn _enderecos_do_tipo(string tipo) -> string[] ={
     return lista;
 }
 
-// Um movimento grava TRÊS coleções, nesta ordem: posições (a verdade),
-// totais e histórico. Não há transação na linguagem (L-02): se uma
-// gravação falhar no meio, iniciar() reconcilia os totais a partir das
-// posições; o histórico pode ficar sem o movimento.
+// Um movimento grava TRÊS coleções: posições (a verdade), totais e
+// histórico. Entram juntas na transação da requisição, ou nenhuma entra.
 //
 // O total é somado incrementalmente (saldo + qtd), exatamente como na
 // v0.2, para que os totais não mudem nem na última casa decimal.
@@ -163,9 +161,10 @@ fn _movimentar_lote(string produto, string endereco, number qtd, string tipo, st
         + ",\"endereco\":" + json_encode(endereco)
         + ",\"saldo_endereco\":" + to_string(novo_end)
         + ",\"lote\":" + json_encode(lote) + "}";
-    bool ok = db::salvar(_dir, "posicoes", _posicoes)
-        && db::salvar(_dir, "saldos", _saldos)
-        && db::salvar(_dir, "movimentos", _movimentos);
+    string posicao = rg::chave(endereco, produto);
+    bool ok = db::gravar(_dir, "posicoes", posicao, _posicoes[posicao])
+        && db::gravar(_dir, "saldos", produto, _saldos[produto])
+        && db::gravar(_dir, "movimentos", id, _movimentos[id]);
     string dados_ev = "produto=" + url_encode(produto) + "&quantidade=" + to_string(qtd) + "&saldo=" + to_string(novo)
         + "&endereco=" + url_encode(endereco) + "&saldo_endereco=" + to_string(novo_end)
         + "&origem=" + url_encode(origem);
@@ -295,10 +294,10 @@ fn iniciar(string dir) -> bool ={
     _compras_abertas = db::carregar(dir, "compras_abertas");
     _proximo = db::maior_id(_movimentos) + 1;
     if (!has(_enderecos, rg::GERAL)) { _enderecos[rg::GERAL] = json_encode(rg::geral()); }
-    if (file_exists(db::caminho(dir, "posicoes"))) {
+    if (db::existe(dir, "posicoes")) {
         _posicoes = db::carregar(dir, "posicoes");
         // Reconcilia: as posições são a verdade. Um total que diverge
-        // da soma (gravação interrompida, L-02) é recalculado; um que
+        // da soma (dados da versão em JSON) é recalculado; um que
         // bate fica como está (sem ruído de ponto flutuante).
         map<string,string> soma = {};
         for (string ch in keys(_posicoes)) {
@@ -311,14 +310,15 @@ fn iniciar(string dir) -> bool ={
             number s = parse_number(soma[p]) ?? 0.0;
             if (abs(s - saldo(p)) > 0.000001) { _saldos[p] = soma[p]; }
         }
+        db::salvar(dir, "saldos", _saldos);
     } else {
-        // Migração da v0.2: saldo só por produto -> endereço GERAL. Só
-        // em memória; o primeiro movimento grava posicoes.json.
+        // Migração da v0.2: saldo só por produto -> endereço GERAL.
         map<string,string> migradas = {};
         _posicoes = migradas;
         for (string p in keys(_saldos)) {
             _posicoes[rg::chave(rg::GERAL, p)] = _saldos[p];
         }
+        db::salvar(dir, "posicoes", _posicoes);
     }
     return true;
 }
@@ -399,13 +399,13 @@ fn _compra_aberta(map<string,string> d) ={
     string id = form::campo(d, "pedido");
     if (len(id) == 0) { return; }
     _compras_abertas[id] = form::campo(d, "itens");
-    db::salvar(_dir, "compras_abertas", _compras_abertas);
+    db::gravar(_dir, "compras_abertas", id, _compras_abertas[id]);
 }
 
 fn _compra_encerrada(string id) ={
     if (len(id) > 0 && has(_compras_abertas, id)) {
         remove(_compras_abertas, id);
-        db::salvar(_dir, "compras_abertas", _compras_abertas);
+        db::apagar(_dir, "compras_abertas", id);
     }
 }
 
@@ -447,7 +447,7 @@ fn _registrar_op(map<string,string> d) ={
             if (len(partes) >= 3) { feito = partes[2]; }
         }
         _ops_abertas[id] = produto + ":" + to_string(qtd) + ":" + feito;
-        db::salvar(_dir, "ops_abertas", _ops_abertas);
+        db::gravar(_dir, "ops_abertas", id, _ops_abertas[id]);
     }
 }
 
@@ -455,7 +455,7 @@ fn _encerrar_op(map<string,string> d) ={
     string id = form::campo(d, "op");
     if (len(id) > 0 && has(_ops_abertas, id)) {
         remove(_ops_abertas, id);
-        db::salvar(_dir, "ops_abertas", _ops_abertas);
+        db::apagar(_dir, "ops_abertas", id);
     }
 }
 
@@ -544,7 +544,7 @@ fn _salvar_endereco(k::Requisicao r) -> k::Resposta ={
         return k::erro(422, falha);
     }
     _enderecos[e.codigo] = json_encode(e);
-    if (!db::salvar(_dir, "enderecos", _enderecos)) { return k::erro(500, "falha ao gravar endereços"); }
+    if (!db::gravar(_dir, "enderecos", e.codigo, _enderecos[e.codigo])) { return k::erro(500, "falha ao gravar endereços"); }
     return k::criado(_enderecos[e.codigo]);
 }
 
@@ -633,7 +633,7 @@ fn _salvar_regra(k::Requisicao r) -> k::Resposta ={
     string falha = rg::validar_regra(regra);
     if (len(falha) > 0) { return k::erro(422, falha); }
     _regras[p] = json_encode(regra);
-    if (!db::salvar(_dir, "reposicao", _regras)) { return k::erro(500, "falha ao gravar a regra"); }
+    if (!db::gravar(_dir, "reposicao", p, _regras[p])) { return k::erro(500, "falha ao gravar a regra"); }
     return k::criado(_regras[p]);
 }
 

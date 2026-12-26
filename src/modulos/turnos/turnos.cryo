@@ -217,7 +217,7 @@ fn _processar_apontamento(string op_ref, string posto, number boas, number refug
     };
 
     _metricas[id] = json_encode(nova);
-    db::salvar(_dir, "metricas", _metricas);
+    db::gravar(_dir, "metricas", id, _metricas[id]);
 }
 
 fn ao_evento(k::Evento e) -> bool ={
@@ -263,7 +263,7 @@ fn _salvar_turno(k::Requisicao r) -> k::Resposta ={
         horas_produtivas: horas
     };
     _turnos[codigo] = json_encode(t);
-    db::salvar(_dir, "turnos", _turnos);
+    db::gravar(_dir, "turnos", codigo, _turnos[codigo]);
     return k::ok(_turnos[codigo]);
 }
 
@@ -298,7 +298,7 @@ fn _salvar_operador(k::Requisicao r) -> k::Resposta ={
         ativo: ativo
     };
     _operadores[mat] = json_encode(op);
-    db::salvar(_dir, "operadores", _operadores);
+    db::gravar(_dir, "operadores", mat, _operadores[mat]);
 
     // Se métrica ainda não existe, cria inicial
     if (!has(_metricas, mat)) {
@@ -309,7 +309,7 @@ fn _salvar_operador(k::Requisicao r) -> k::Resposta ={
             eficiencia_pct: 100.0, qualidade_pct: 100.0
         };
         _metricas[mat] = json_encode(m);
-        db::salvar(_dir, "metricas", _metricas);
+        db::gravar(_dir, "metricas", mat, _metricas[mat]);
     }
 
     return k::ok(_operadores[mat]);
@@ -333,7 +333,7 @@ fn _salvar_alocacao(k::Requisicao r) -> k::Resposta ={
 
     if (len(mat) == 0) {
         if (has(_alocacoes, posto)) { remove(_alocacoes, posto); }
-        db::salvar(_dir, "alocacoes", _alocacoes);
+        db::apagar(_dir, "alocacoes", posto);
         return k::ok("{\"status\":\"liberado\"}");
     }
 
@@ -346,7 +346,7 @@ fn _salvar_alocacao(k::Requisicao r) -> k::Resposta ={
         alocado_em: now_ms()
     };
     _alocacoes[posto] = json_encode(a);
-    db::salvar(_dir, "alocacoes", _alocacoes);
+    db::gravar(_dir, "alocacoes", posto, _alocacoes[posto]);
 
     ev::publicar("turnos.operador_alocado", "turnos", "posto=" + url_encode(posto)
         + "&matricula=" + url_encode(mat) + "&operador=" + url_encode(op.nome));

@@ -1,0 +1,571 @@
+From 4e7295282ef5360bbf6730f2c7ad6995d8d6f11d Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Sat, 26 Dec 2026 15:35:09 +0000
+Subject: [PATCH] =?UTF-8?q?Nativas=20126-133:=20SQLite,=20certificado=20A1?=
+ =?UTF-8?q?=20(PKCS#12)=20e=20HTTP=20com=20TLS=20m=C3=BAtuo?=
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_015fJ9rEdUC5NfjFejpZniyy
+---
+ PYRO_BYTECODE.md  |  18 +++
+ vm/ext.go         | 349 ++++++++++++++++++++++++++++++++++++++++++++++
+ vm/ext_pkcs12.go  |  14 ++
+ vm/ext_sqlite.go  |   6 +
+ vm/go.mod         |  19 +++
+ vm/go.sum         |  51 +++++++
+ vm/main.go        |  16 +++
+ vm/pyro_runtime.c |   4 +
+ 8 files changed, 477 insertions(+)
+ create mode 100644 vm/ext.go
+ create mode 100644 vm/ext_pkcs12.go
+ create mode 100644 vm/ext_sqlite.go
+ create mode 100644 vm/go.sum
+
+diff --git a/PYRO_BYTECODE.md b/PYRO_BYTECODE.md
+index 143a204..b12a45d 100644
+--- a/PYRO_BYTECODE.md
++++ b/PYRO_BYTECODE.md
+@@ -130,6 +130,24 @@ and the AOT), and the self-hosted generator (`nativeId` in
+ | 117 | `surf_blit` | 118 | `surf_save_bmp` | 119 | `surf_free` |
+ | 120 | `sha512` | 121 | `pbkdf2_sha256` | 122 | `aes_gcm_encrypt` |
+ | 123 | `aes_gcm_decrypt` | 124 | `base64url_encode` | 125 | `base64url_decode` |
++| 126 | `db_open` | 127 | `db_exec` | 128 | `db_query` |
++| 129 | `db_close` | 130 | `digest_b64` | 131 | `pfx_info` |
++| 132 | `pfx_sign` | 133 | `http_request` | | |
++
++126–133 exist **only on the Go VM** (`vm/ext.go`); the C runtime faults with a
++message saying so. All of them throw a catchable string, except `http_request`,
++which reports a failure in its result.
++
++| Builtin | |
++|---|---|
++| `db_open(path) -> int` | SQLite file, or `":memory:"`. One connection per handle |
++| `db_exec(db, sql, params) -> int` | rows changed. `?` in the SQL, values in the array |
++| `db_query(db, sql, params) -> map<string,string>[]` | every column as text; `NULL` is `""` |
++| `db_close(db)` | |
++| `digest_b64(alg, data) -> string` | `sha1` or `sha256`, in base64 |
++| `pfx_info(path, password) -> map<string,string>` | `subject`, `issuer`, `serial`, `not_before`, `not_after` (epoch ms), `cert_b64` (DER) |
++| `pfx_sign(path, password, alg, data) -> string` | RSA PKCS#1 v1.5, in base64 |
++| `http_request(method, url, headers, body, options) -> map<string,string>` | `status` (`"0"` if it never answered), `body`, `error`. Options: `timeout_ms`, `pfx` + `pfx_password` (client certificate), `ca_pem` (extra trusted roots) |
+ 
+ Enums generate no code: each member (`Nivel_ALTO`) becomes an integer constant at
+ compile time.
+diff --git a/vm/ext.go b/vm/ext.go
+new file mode 100644
+index 0000000..97e8810
+--- /dev/null
++++ b/vm/ext.go
+@@ -0,0 +1,349 @@
++// ext.go — natives that need more than the standard library's encodings:
++// SQLite (126–129), and what talking to a government or bank API takes:
++// digests, PKCS#12 certificates and HTTPS with a client certificate (130–133).
++//
++// SQLite is reached through database/sql; the driver itself is linked by
++// ext_sqlite.go, so a VM built without network still compiles without it and
++// db_open says why it cannot work.
++package main
++
++import (
++	"context"
++	"crypto"
++	"crypto/rand"
++	"crypto/rsa"
++	"crypto/sha1"
++	"crypto/sha256"
++	"crypto/tls"
++	"crypto/x509"
++	"database/sql"
++	"encoding/base64"
++	"errors"
++	"fmt"
++	"io"
++	"net/http"
++	"os"
++	"strconv"
++	"strings"
++	"sync"
++	"time"
++)
++
++// Set by ext_sqlite.go and ext_pkcs12.go when they are part of the build.
++var sqliteDriver = ""
++var decodePFX func(data []byte, password string) (any, *x509.Certificate, []*x509.Certificate, error)
++
++// ── SQLite ──────────────────────────────────────────────────
++
++// One pinned connection per handle: BEGIN/COMMIT and PRAGMAs are per
++// connection, and a pool would spread them over several.
++type dbHandle struct {
++	pool *sql.DB
++	conn *sql.Conn
++}
++
++var (
++	dbMu   sync.Mutex
++	dbs    = map[int64]*dbHandle{}
++	dbNext int64
++)
++
++func dbGet(v Value) (*dbHandle, string) {
++	h := dbs[nativeInt(v)]
++	if h == nil {
++		return nil, "[Cryo DB] invalid or closed database handle"
++	}
++	return h, ""
++}
++
++func dbParams(v Value) []any {
++	if v.arr == nil {
++		return nil
++	}
++	out := make([]any, len(*v.arr))
++	for i, p := range *v.arr {
++		switch p.k {
++		case kNull:
++			out[i] = nil
++		case kInt:
++			out[i] = p.i
++		case kFloat:
++			out[i] = p.f
++		default:
++			out[i] = p.String()
++		}
++	}
++	return out
++}
++
++// Every column comes back as text, so a row is a map<string,string>. NULL is
++// "": SQL has coalesce() and typeof() for whoever must tell them apart.
++func dbText(x any) string {
++	switch t := x.(type) {
++	case nil:
++		return ""
++	case []byte:
++		return string(t)
++	case string:
++		return t
++	case int64:
++		return strconv.FormatInt(t, 10)
++	case float64:
++		return vFloat(t).String()
++	case bool:
++		if t {
++			return "1"
++		}
++		return "0"
++	case time.Time:
++		return t.UTC().Format(time.RFC3339Nano)
++	}
++	return fmt.Sprint(x)
++}
++
++func dbNative(id int, a []Value) (Value, string) {
++	dbMu.Lock()
++	defer dbMu.Unlock()
++	ctx := context.Background()
++	fail := func(what string, err error) (Value, string) {
++		return vNull(), "[Cryo DB] " + what + ": " + err.Error()
++	}
++	switch id {
++	case 126: // db_open(path) -> handle
++		path := a[0].String()
++		if path != ":memory:" {
++			capFS(false, path, "db_open()")
++		}
++		if sqliteDriver == "" {
++			return vNull(), "[Cryo DB] this VM was built without SQLite: rebuild it with network access"
++		}
++		// The path is a file name, never a URI: `?` in it would be read as options.
++		if strings.HasPrefix(path, "file:") || strings.Contains(path, "?") {
++			return vNull(), "[Cryo DB] db_open: the path must be a plain file name"
++		}
++		pool, err := sql.Open(sqliteDriver, path)
++		if err != nil {
++			return fail("db_open", err)
++		}
++		pool.SetMaxOpenConns(1)
++		conn, err := pool.Conn(ctx)
++		if err == nil {
++			// Reads the header: a file that is not a database fails here.
++			_, err = conn.ExecContext(ctx, "PRAGMA busy_timeout=3000; PRAGMA foreign_keys=ON; SELECT count(*) FROM sqlite_master")
++		}
++		if err != nil {
++			pool.Close()
++			return fail("db_open", err)
++		}
++		dbNext++
++		dbs[dbNext] = &dbHandle{pool, conn}
++		return vInt(dbNext), ""
++	case 127: // db_exec(db, sql, params) -> rows changed
++		h, e := dbGet(a[0])
++		if e != "" {
++			return vNull(), e
++		}
++		r, err := h.conn.ExecContext(ctx, a[1].String(), dbParams(a[2])...)
++		if err != nil {
++			return fail("db_exec", err)
++		}
++		n, _ := r.RowsAffected()
++		return vInt(n), ""
++	case 128: // db_query(db, sql, params) -> map<string,string>[]
++		h, e := dbGet(a[0])
++		if e != "" {
++			return vNull(), e
++		}
++		rows, err := h.conn.QueryContext(ctx, a[1].String(), dbParams(a[2])...)
++		if err != nil {
++			return fail("db_query", err)
++		}
++		defer rows.Close()
++		cols, err := rows.Columns()
++		if err != nil {
++			return fail("db_query", err)
++		}
++		out := []Value{}
++		cells := make([]any, len(cols))
++		ptrs := make([]any, len(cols))
++		for i := range cells {
++			ptrs[i] = &cells[i]
++		}
++		for rows.Next() {
++			if err := rows.Scan(ptrs...); err != nil {
++				return fail("db_query", err)
++			}
++			m := make(map[any]Value, len(cols))
++			for i, c := range cols {
++				m[c] = vStr(dbText(cells[i]))
++			}
++			out = append(out, vMap(m))
++		}
++		if err := rows.Err(); err != nil {
++			return fail("db_query", err)
++		}
++		return vArr(out), ""
++	case 129: // db_close(db) -> null
++		id := nativeInt(a[0])
++		if h := dbs[id]; h != nil {
++			delete(dbs, id)
++			h.conn.Close()
++			if err := h.pool.Close(); err != nil {
++				return fail("db_close", err)
++			}
++		}
++		return vNull(), ""
++	}
++	return vNull(), fmt.Sprintf("unknown db native: id=%d", id)
++}
++
++// ── certificates, signatures and mutual TLS ─────────────────
++
++func hashOf(alg string, data []byte) (crypto.Hash, []byte, error) {
++	switch strings.ToLower(alg) {
++	case "sha1": // broken for new designs; XML-DSig profiles still demand it
++		h := sha1.Sum(data)
++		return crypto.SHA1, h[:], nil
++	case "sha256":
++		h := sha256.Sum256(data)
++		return crypto.SHA256, h[:], nil
++	}
++	return 0, nil, fmt.Errorf("unsupported digest %q (use sha1 or sha256)", alg)
++}
++
++func loadPFX(path, password, what string) (*rsa.PrivateKey, *x509.Certificate, []*x509.Certificate, error) {
++	capFS(true, path, what)
++	if decodePFX == nil {
++		return nil, nil, nil, errors.New("this VM was built without PKCS#12: rebuild it with network access")
++	}
++	data, err := os.ReadFile(path)
++	if err != nil {
++		return nil, nil, nil, err
++	}
++	key, cert, chain, err := decodePFX(data, password)
++	if err != nil {
++		return nil, nil, nil, err
++	}
++	k, ok := key.(*rsa.PrivateKey)
++	if !ok {
++		return nil, nil, nil, errors.New("the certificate's key is not RSA")
++	}
++	return k, cert, chain, nil
++}
++
++func netNative(id int, a []Value) (Value, string) {
++	switch id {
++	case 130: // digest_b64(alg, data) -> base64
++		_, h, err := hashOf(a[0].String(), []byte(a[1].String()))
++		if err != nil {
++			return vNull(), "[Cryo Crypto] digest_b64: " + err.Error()
++		}
++		return vStr(base64.StdEncoding.EncodeToString(h)), ""
++	case 131: // pfx_info(path, password) -> map
++		_, c, _, err := loadPFX(a[0].String(), a[1].String(), "pfx_info()")
++		if err != nil {
++			return vNull(), "[Cryo Crypto] pfx_info: " + err.Error()
++		}
++		return vMap(map[any]Value{
++			"subject":    vStr(c.Subject.CommonName),
++			"issuer":     vStr(c.Issuer.CommonName),
++			"serial":     vStr(c.SerialNumber.String()),
++			"not_before": vStr(strconv.FormatInt(c.NotBefore.UnixMilli(), 10)),
++			"not_after":  vStr(strconv.FormatInt(c.NotAfter.UnixMilli(), 10)),
++			"cert_b64":   vStr(base64.StdEncoding.EncodeToString(c.Raw)),
++		}), ""
++	case 132: // pfx_sign(path, password, alg, data) -> base64 (RSA PKCS#1 v1.5)
++		k, _, _, err := loadPFX(a[0].String(), a[1].String(), "pfx_sign()")
++		if err != nil {
++			return vNull(), "[Cryo Crypto] pfx_sign: " + err.Error()
++		}
++		alg, h, err := hashOf(a[2].String(), []byte(a[3].String()))
++		if err != nil {
++			return vNull(), "[Cryo Crypto] pfx_sign: " + err.Error()
++		}
++		sig, err := rsa.SignPKCS1v15(rand.Reader, k, alg, h)
++		if err != nil {
++			return vNull(), "[Cryo Crypto] pfx_sign: " + err.Error()
++		}
++		return vStr(base64.StdEncoding.EncodeToString(sig)), ""
++	case 133: // http_request(method, url, headers, body, options) -> {status, body, error}
++		return httpRequest(a[0].String(), a[1].String(), a[2], a[3].String(), a[4]), ""
++	}
++	return vNull(), fmt.Sprintf("unknown native: id=%d", id)
++}
++
++// Never throws: a network failure is an everyday answer, not a fault.
++// options: timeout_ms (15000), pfx + pfx_password (client certificate),
++// ca_pem (path of extra trusted roots, added to the system's).
++func httpRequest(method, url string, headers Value, body string, options Value) Value {
++	answer := func(status int, body, e string) Value {
++		return vMap(map[any]Value{"status": vStr(strconv.Itoa(status)), "body": vStr(body), "error": vStr(e)})
++	}
++	opt := func(name string) string {
++		if v, ok := options.m[name]; ok {
++			return v.String()
++		}
++		return ""
++	}
++	capNet(url, "http_request()")
++	timeout := 15 * time.Second
++	if ms, err := strconv.Atoi(opt("timeout_ms")); err == nil && ms > 0 {
++		timeout = time.Duration(ms) * time.Millisecond
++	}
++	// Some government endpoints ask for the certificate only after the
++	// request line, by renegotiating a TLS 1.2 session.
++	cfg := &tls.Config{MinVersion: tls.VersionTLS12, Renegotiation: tls.RenegotiateOnceAsClient}
++	if p := opt("pfx"); p != "" {
++		k, c, chain, err := loadPFX(p, opt("pfx_password"), "http_request()")
++		if err != nil {
++			return answer(0, "", "client certificate: "+err.Error())
++		}
++		raw := [][]byte{c.Raw}
++		for _, x := range chain {
++			raw = append(raw, x.Raw)
++		}
++		cert := tls.Certificate{Certificate: raw, PrivateKey: k, Leaf: c}
++		// Always send it: the issuers a server lists are often incomplete.
++		cfg.GetClientCertificate = func(*tls.CertificateRequestInfo) (*tls.Certificate, error) { return &cert, nil }
++	}
++	if p := opt("ca_pem"); p != "" {
++		capFS(true, p, "http_request()")
++		pem, err := os.ReadFile(p)
++		if err != nil {
++			return answer(0, "", "ca_pem: "+err.Error())
++		}
++		roots, err := x509.SystemCertPool()
++		if err != nil {
++			roots = x509.NewCertPool()
++		}
++		if !roots.AppendCertsFromPEM(pem) {
++			return answer(0, "", "ca_pem: no certificate in "+p)
++		}
++		cfg.RootCAs = roots
++	}
++	req, err := http.NewRequest(method, url, strings.NewReader(body))
++	if err != nil {
++		return answer(0, "", err.Error())
++	}
++	for k, v := range headers.m {
++		req.Header.Set(fmt.Sprint(k), v.String())
++	}
++	tr := &http.Transport{Proxy: http.ProxyFromEnvironment, TLSClientConfig: cfg, DisableKeepAlives: true}
++	client := &http.Client{Transport: tr, Timeout: timeout,
++		// The body may be signed or fiscal: never replay it somewhere else.
++		CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
++	resp, err := client.Do(req)
++	if err != nil {
++		return answer(0, "", err.Error())
++	}
++	defer resp.Body.Close()
++	const limit = 32 << 20
++	data, err := io.ReadAll(io.LimitReader(resp.Body, limit+1))
++	if err != nil {
++		return answer(resp.StatusCode, "", err.Error())
++	}
++	if len(data) > limit {
++		return answer(resp.StatusCode, "", "response larger than 32 MB")
++	}
++	return answer(resp.StatusCode, string(data), "")
++}
+diff --git a/vm/ext_pkcs12.go b/vm/ext_pkcs12.go
+new file mode 100644
+index 0000000..116fec5
+--- /dev/null
++++ b/vm/ext_pkcs12.go
+@@ -0,0 +1,14 @@
++// Links the PKCS#12 decoder, which the standard library does not have.
++package main
++
++import (
++	"crypto/x509"
++
++	pkcs12 "software.sslmate.com/src/go-pkcs12"
++)
++
++func init() {
++	decodePFX = func(data []byte, password string) (any, *x509.Certificate, []*x509.Certificate, error) {
++		return pkcs12.DecodeChain(data, password)
++	}
++}
+diff --git a/vm/ext_sqlite.go b/vm/ext_sqlite.go
+new file mode 100644
+index 0000000..fa5aa55
+--- /dev/null
++++ b/vm/ext_sqlite.go
+@@ -0,0 +1,6 @@
++// Links the SQLite driver (pure Go, no cgo: it cross-compiles like the rest).
++package main
++
++import _ "modernc.org/sqlite"
++
++func init() { sqliteDriver = "sqlite" }
+diff --git a/vm/go.mod b/vm/go.mod
+index 1cf3d06..0af9cb5 100644
+--- a/vm/go.mod
++++ b/vm/go.mod
+@@ -1,3 +1,22 @@
+ module pyrovm
+ 
+ go 1.21
++
++require (
++	modernc.org/sqlite v1.35.0
++	software.sslmate.com/src/go-pkcs12 v0.7.0
++)
++
++require (
++	github.com/dustin/go-humanize v1.0.1 // indirect
++	github.com/google/uuid v1.6.0 // indirect
++	github.com/mattn/go-isatty v0.0.20 // indirect
++	github.com/ncruces/go-strftime v0.1.9 // indirect
++	github.com/remyoudompheng/bigfft v0.0.0-20230129092748-24d4a6f8daec // indirect
++	golang.org/x/crypto v0.11.0 // indirect
++	golang.org/x/exp v0.0.0-20230315142452-642cacee5cc0 // indirect
++	golang.org/x/sys v0.28.0 // indirect
++	modernc.org/libc v1.61.13 // indirect
++	modernc.org/mathutil v1.7.1 // indirect
++	modernc.org/memory v1.8.2 // indirect
++)
+diff --git a/vm/go.sum b/vm/go.sum
+new file mode 100644
+index 0000000..dba0473
+--- /dev/null
++++ b/vm/go.sum
+@@ -0,0 +1,51 @@
++github.com/dustin/go-humanize v1.0.1 h1:GzkhY7T5VNhEkwH0PVJgjz+fX1rhBrR7pRT3mDkpeCY=
++github.com/dustin/go-humanize v1.0.1/go.mod h1:Mu1zIs6XwVuF/gI1OepvI0qD18qycQx+mFykh5fBlto=
++github.com/google/pprof v0.0.0-20240409012703-83162a5b38cd h1:gbpYu9NMq8jhDVbvlGkMFWCjLFlqqEZjEmObmhUy6Vo=
++github.com/google/pprof v0.0.0-20240409012703-83162a5b38cd/go.mod h1:kf6iHlnVGwgKolg33glAes7Yg/8iWP8ukqeldJSO7jw=
++github.com/google/uuid v1.6.0 h1:NIvaJDMOsjHA8n1jAhLSgzrAzy1Hgr+hNrb57e+94F0=
++github.com/google/uuid v1.6.0/go.mod h1:TIyPZe4MgqvfeYDBFedMoGGpEw/LqOeaOT+nhxU+yHo=
++github.com/mattn/go-isatty v0.0.20 h1:xfD0iDuEKnDkl03q4limB+vH+GxLEtL/jb4xVJSWWEY=
++github.com/mattn/go-isatty v0.0.20/go.mod h1:W+V8PltTTMOvKvAeJH7IuucS94S2C6jfK/D7dTCTo3Y=
++github.com/ncruces/go-strftime v0.1.9 h1:bY0MQC28UADQmHmaF5dgpLmImcShSi2kHU9XLdhx/f4=
++github.com/ncruces/go-strftime v0.1.9/go.mod h1:Fwc5htZGVVkseilnfgOVb9mKy6w1naJmn9CehxcKcls=
++github.com/remyoudompheng/bigfft v0.0.0-20230129092748-24d4a6f8daec h1:W09IVJc94icq4NjY3clb7Lk8O1qJ8BdBEF8z0ibU0rE=
++github.com/remyoudompheng/bigfft v0.0.0-20230129092748-24d4a6f8daec/go.mod h1:qqbHyh8v60DhA7CoWK5oRCqLrMHRGoxYCSS9EjAz6Eo=
++golang.org/x/crypto v0.11.0 h1:6Ewdq3tDic1mg5xRO4milcWCfMVQhI4NkqWWvqejpuA=
++golang.org/x/crypto v0.11.0/go.mod h1:xgJhtzW8F9jGdVFWZESrid1U1bjeNy4zgy5cRr/CIio=
++golang.org/x/exp v0.0.0-20230315142452-642cacee5cc0 h1:pVgRXcIictcr+lBQIFeiwuwtDIs4eL21OuM9nyAADmo=
++golang.org/x/exp v0.0.0-20230315142452-642cacee5cc0/go.mod h1:CxIveKay+FTh1D0yPZemJVgC/95VzuuOLq5Qi4xnoYc=
++golang.org/x/mod v0.19.0 h1:fEdghXQSo20giMthA7cd28ZC+jts4amQ3YMXiP5oMQ8=
++golang.org/x/mod v0.19.0/go.mod h1:hTbmBsO62+eylJbnUtE2MGJUyE7QWk4xUqPFrRgJ+7c=
++golang.org/x/sync v0.7.0 h1:YsImfSBoP9QPYL0xyKJPq0gcaJdG3rInoqxTWbfQu9M=
++golang.org/x/sync v0.7.0/go.mod h1:Czt+wKu1gCyEFDUtn0jG5QVvpJ6rzVqr5aXyt9drQfk=
++golang.org/x/sys v0.6.0/go.mod h1:oPkhp1MJrh7nUepCBck5+mAzfO9JrbApNNgaTdGDITg=
++golang.org/x/sys v0.28.0 h1:Fksou7UEQUWlKvIdsqzJmUmCX3cZuD2+P3XyyzwMhlA=
++golang.org/x/sys v0.28.0/go.mod h1:/VUhepiaJMQUp4+oa/7Zr1D23ma6VTLIYjOOTFZPUcA=
++golang.org/x/tools v0.23.0 h1:SGsXPZ+2l4JsgaCKkx+FQ9YZ5XEtA1GZYuoDjenLjvg=
++golang.org/x/tools v0.23.0/go.mod h1:pnu6ufv6vQkll6szChhK3C3L/ruaIv5eBeztNG8wtsI=
++modernc.org/cc/v4 v4.24.4 h1:TFkx1s6dCkQpd6dKurBNmpo+G8Zl4Sq/ztJ+2+DEsh0=
++modernc.org/cc/v4 v4.24.4/go.mod h1:uVtb5OGqUKpoLWhqwNQo/8LwvoiEBLvZXIQ/SmO6mL0=
++modernc.org/ccgo/v4 v4.23.16 h1:Z2N+kk38b7SfySC1ZkpGLN2vthNJP1+ZzGZIlH7uBxo=
++modernc.org/ccgo/v4 v4.23.16/go.mod h1:nNma8goMTY7aQZQNTyN9AIoJfxav4nvTnvKThAeMDdo=
++modernc.org/fileutil v1.3.0 h1:gQ5SIzK3H9kdfai/5x41oQiKValumqNTDXMvKo62HvE=
++modernc.org/fileutil v1.3.0/go.mod h1:XatxS8fZi3pS8/hKG2GH/ArUogfxjpEKs3Ku3aK4JyQ=
++modernc.org/gc/v2 v2.6.3 h1:aJVhcqAte49LF+mGveZ5KPlsp4tdGdAOT4sipJXADjw=
++modernc.org/gc/v2 v2.6.3/go.mod h1:YgIahr1ypgfe7chRuJi2gD7DBQiKSLMPgBQe9oIiito=
++modernc.org/libc v1.61.13 h1:3LRd6ZO1ezsFiX1y+bHd1ipyEHIJKvuprv0sLTBwLW8=
++modernc.org/libc v1.61.13/go.mod h1:8F/uJWL/3nNil0Lgt1Dpz+GgkApWh04N3el3hxJcA6E=
++modernc.org/mathutil v1.7.1 h1:GCZVGXdaN8gTqB1Mf/usp1Y/hSqgI2vAGGP4jZMCxOU=
++modernc.org/mathutil v1.7.1/go.mod h1:4p5IwJITfppl0G4sUEDtCr4DthTaT47/N3aT6MhfgJg=
++modernc.org/memory v1.8.2 h1:cL9L4bcoAObu4NkxOlKWBWtNHIsnnACGF/TbqQ6sbcI=
++modernc.org/memory v1.8.2/go.mod h1:ZbjSvMO5NQ1A2i3bWeDiVMxIorXwdClKE/0SZ+BMotU=
++modernc.org/opt v0.1.4 h1:2kNGMRiUjrp4LcaPuLY2PzUfqM/w9N23quVwhKt5Qm8=
++modernc.org/opt v0.1.4/go.mod h1:03fq9lsNfvkYSfxrfUhZCWPk1lm4cq4N+Bh//bEtgns=
++modernc.org/sortutil v1.2.1 h1:+xyoGf15mM3NMlPDnFqrteY07klSFxLElE2PVuWIJ7w=
++modernc.org/sortutil v1.2.1/go.mod h1:7ZI3a3REbai7gzCLcotuw9AC4VZVpYMjDzETGsSMqJE=
++modernc.org/sqlite v1.35.0 h1:yQps4fegMnZFdphtzlfQTCNBWtS0CZv48pRpW3RFHRw=
++modernc.org/sqlite v1.35.0/go.mod h1:9cr2sicr7jIaWTBKQmAxQLfBv9LL0su4ZTEV+utt3ic=
++modernc.org/strutil v1.2.1 h1:UneZBkQA+DX2Rp35KcM69cSsNES9ly8mQWD71HKlOA0=
++modernc.org/strutil v1.2.1/go.mod h1:EHkiggD70koQxjVdSBM3JKM7k6L0FbGE5eymy9i3B9A=
++modernc.org/token v1.1.0 h1:Xl7Ap9dKaEs5kLoOQeQmPWevfnk/DM5qcLcYlA8ys6Y=
++modernc.org/token v1.1.0/go.mod h1:UGzOrNV1mAFSEB63lOFHIpNRUVMvYTc6yu1SMY/XTDM=
++software.sslmate.com/src/go-pkcs12 v0.7.0 h1:Db8W44cB54TWD7stUFFSWxdfpdn6fZVcDl0w3R4RVM0=
++software.sslmate.com/src/go-pkcs12 v0.7.0/go.mod h1:Qiz0EyvDRJjjxGyUQa2cCNZn/wMyzrRJ/qcDXOQazLI=
+diff --git a/vm/main.go b/vm/main.go
+index 5555098..81cddef 100644
+--- a/vm/main.go
++++ b/vm/main.go
+@@ -3059,6 +3059,22 @@ func runEntryImpl(p *Program, entryFn int, initArgs []Value, initGlobals []Value
+ 				sp++
+ 				break
+ 			}
++			if nid >= 126 && nid <= 133 {
++				call := dbNative
++				if nid >= 130 {
++					call = netNative
++				}
++				res, errMsg := call(nid, args)
++				if errMsg != "" {
++					if !raise(vStr(errMsg)) {
++						abort(errMsg)
++					}
++					break
++				}
++				stack[sp] = res
++				sp++
++				break
++			}
+ 			stack[sp] = native(nid, args)
+ 			sp++
+ 		default:
+diff --git a/vm/pyro_runtime.c b/vm/pyro_runtime.c
+index 1d21290..c88318c 100644
+--- a/vm/pyro_runtime.c
++++ b/vm/pyro_runtime.c
+@@ -3897,6 +3897,10 @@ Value native(int id, Value* a, int argc) {
+                 }
+                 return val_null();
+             }
++        case 126: case 127: case 128: case 129:
++        case 130: case 131: case 132: case 133:
++            pyro_fault("[Cryo] db_*, pfx_*, digest_b64 and http_request need the Go VM (cryoc bundle, not AOT C)");
++            return val_null();
+         case 120: case 121: case 122: case 123: case 124: case 125:
+             {
+                 /* Phase 26: production crypto (120=sha512, 121=pbkdf2_sha256,
+-- 
+2.43.0
+

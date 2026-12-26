@@ -35,7 +35,7 @@
 //    pelo menos 15 min OPERANDO + PARADO na janela: sem isso o primeiro
 //    evento do dia (etapa recém-iniciada, nada apontado) daria OEE 0.
 //
-//  Persistência: dados/indicadores/{intervalos,apontamentos,estado}.json,
+//  Persistência: coleções intervalos, apontamentos e estado,
 //  com retenção de 8 dias (a janela máxima consultável é 168 h).
 // ============================================================
 
@@ -90,25 +90,17 @@ fn _com_fim(oee::Intervalo i, int inicio, int fim) -> oee::Intervalo ={
 
 // Descarta o que já saiu da retenção. Roda no início e, depois, no
 // máximo uma vez por hora.
-fn _podar(int agora) -> bool ={
+fn _podar(int agora) ={
     int corte = agora - RETENCAO_MS;
-    bool mudou = false;
     for (string c in keys(_ivs)) {
         oee::Intervalo i = _iv(c);
-        if (i.fim > 0 && i.fim < corte) { remove(_ivs, c); mudou = true; }
+        if (i.fim > 0 && i.fim < corte) { remove(_ivs, c); db::apagar(_dir, "intervalos", c); }
     }
     for (string c in keys(_aps)) {
         oee::Apontamento a = json_decode(_aps[c]) as oee::Apontamento;
-        if (a.ts < corte) { remove(_aps, c); mudou = true; }
+        if (a.ts < corte) { remove(_aps, c); db::apagar(_dir, "apontamentos", c); }
     }
     _ultima_poda = agora;
-    return mudou;
-}
-
-fn _gravar() -> bool ={
-    bool ok1 = db::salvar(_dir, "intervalos", _ivs);
-    bool ok2 = db::salvar(_dir, "apontamentos", _aps);
-    return ok1 && ok2;
 }
 
 fn iniciar(string dir) -> bool ={
@@ -117,7 +109,7 @@ fn iniciar(string dir) -> bool ={
     _aps = db::carregar(_dir, "apontamentos");
     _estado = db::carregar(_dir, "estado");
     _proximo_ap = db::maior_id(_aps) + 1;
-    if (_podar(now_ms())) { _gravar(); }
+    _podar(now_ms());
     return true;
 }
 
@@ -142,6 +134,7 @@ fn _maquina(k::Evento e, map<string,string> d) -> bool ={
         _ivs[chave] = json_encode(oee::Intervalo {
             posto: posto, tipo: oee::PARADO, inicio: inicio, fim: 0, motivo: motivo
         });
+        db::gravar(_dir, "intervalos", chave, _ivs[chave]);
         return true;
     }
     if (e.tipo != "maquina.liberada") { return false; }
@@ -157,6 +150,7 @@ fn _maquina(k::Evento e, map<string,string> d) -> bool ={
     _ivs[chave] = json_encode(oee::Intervalo {
         posto: posto, tipo: oee::PARADO, inicio: inicio, fim: max(fim, inicio), motivo: motivo
     });
+    db::gravar(_dir, "intervalos", chave, _ivs[chave]);
     return true;
 }
 
@@ -167,7 +161,10 @@ fn _fechar_abertos(string prefixo, int quando) ={
     for (string c in keys(_ivs)) {
         if (!starts_with(c, prefixo)) { continue; }
         oee::Intervalo i = _iv(c);
-        if (i.fim == 0) { _ivs[c] = json_encode(_com_fim(i, i.inicio, max(quando, i.inicio))); }
+        if (i.fim == 0) {
+            _ivs[c] = json_encode(_com_fim(i, i.inicio, max(quando, i.inicio)));
+            db::gravar(_dir, "intervalos", c, _ivs[c]);
+        }
     }
 }
 
@@ -192,6 +189,7 @@ fn _etapa(k::Evento e, map<string,string> d) -> bool ={
             posto: posto, ts: e.ts, tempo_min: form::numero(d, "tempo_min", 0.0),
             boas: boas, refugo: refugo
         });
+        db::gravar(_dir, "apontamentos", to_string(_proximo_ap), _aps[to_string(_proximo_ap)]);
         _proximo_ap = _proximo_ap + 1;
         mudou = true;
     }
@@ -207,6 +205,7 @@ fn _etapa(k::Evento e, map<string,string> d) -> bool ={
         oee::Intervalo i = _iv(chave);
         if (status != "EM_EXECUCAO" && i.fim == 0) {
             _ivs[chave] = json_encode(_com_fim(i, i.inicio, max(fim_ef, i.inicio)));
+            db::gravar(_dir, "intervalos", chave, _ivs[chave]);
             mudou = true;
         }
         return mudou;
@@ -218,6 +217,7 @@ fn _etapa(k::Evento e, map<string,string> d) -> bool ={
         posto: posto, tipo: oee::OPERANDO, inicio: inicio, fim: fim_iv,
         motivo: "OP " + op + " etapa " + etapa
     });
+    db::gravar(_dir, "intervalos", chave, _ivs[chave]);
     return true;
 }
 
@@ -228,7 +228,7 @@ fn _limite_alerta() -> number ={
 }
 
 // indicadores.oee_baixo: OEE da linha nas últimas 8 h abaixo do limite,
-// no máximo um por hora (o instante do último vai para estado.json),
+// no máximo um por hora (o instante do último vai para a coleção estado),
 // e só com base mínima de BASE_ALERTA_MS operando + parado.
 fn _talvez_alertar(int agora) ={
     int ultimo = 0;
@@ -240,7 +240,7 @@ fn _talvez_alertar(int agora) ={
     number limite = _limite_alerta();
     if (l.oee >= limite) { return; }
     _estado["ultimo_alerta"] = to_string(agora);
-    db::salvar(_dir, "estado", _estado);
+    db::gravar(_dir, "estado", "ultimo_alerta", _estado["ultimo_alerta"]);
     ev::publicar("indicadores.oee_baixo", "indicadores",
         "oee=" + to_string(oee::arred(l.oee, 10000.0))
         + "&limite=" + to_string(limite)
@@ -257,7 +257,6 @@ fn ao_evento(k::Evento e) -> bool ={
     if (starts_with(e.tipo, "producao.etapa_")) { mudou = _etapa(e, d); }
     if (!mudou) { return true; }
     if (e.ts - _ultima_poda >= HORA_MS) { _podar(e.ts); }
-    _gravar();
     _talvez_alertar(e.ts);
     return true;
 }

@@ -60,6 +60,11 @@ pub fn retirar() -> k::Evento[] ={
 }
 
 // "*" casa tudo; "op.*" casa por prefixo; o resto é exato.
+// Joga fora a fila: o que a provocou foi desfeito.
+pub fn descartar() ={
+    retirar();
+}
+
 pub fn casa(string padrao, string tipo) -> bool ={
     if (padrao == "*") { return true; }
     if (ends_with(padrao, ".*")) {

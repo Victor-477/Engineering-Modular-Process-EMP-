@@ -110,14 +110,14 @@ fn _com(OrdemProducao op, string status, number produzido, number refugo) -> Ord
 
 fn _gravar(OrdemProducao op) -> bool ={
     _ordens[to_string(op.id)] = json_encode(op);
-    return db::salvar(_dir, "ordens", _ordens);
+    return db::gravar(_dir, "ordens", to_string(op.id), _ordens[to_string(op.id)]);
 }
 
-// Etapas e OP ficam em coleções separadas (sem transação, L-02):
+// Etapas e OP ficam em coleções separadas (gravadas na mesma transação):
 // grava primeiro as etapas, depois a OP.
 fn _gravar_execucao(int id, etp::Execucao ex) -> bool ={
     _execucoes[to_string(id)] = json_encode(ex);
-    return db::salvar(_dir, "etapas", _execucoes);
+    return db::gravar(_dir, "etapas", to_string(id), _execucoes[to_string(id)]);
 }
 
 fn _evento_op(string tipo, OrdemProducao op) ={
@@ -202,6 +202,9 @@ fn iniciar(string dir) -> bool ={
     _ordens = db::carregar(dir, "ordens");
     _execucoes = db::carregar(dir, "etapas");
     _proximo = db::maior_id(_ordens) + 1;
+    // A manutenção, que inicia depois, reanuncia as paradas abertas.
+    map<string,string> nenhum = {};
+    _parados = nenhum;
     return true;
 }
 
@@ -310,17 +313,17 @@ pub fn remover_ativa(int id) -> bool ={
     if (!has(_ordens, chave)) { return false; }
     remove(_ordens, chave);
     if (has(_execucoes, chave)) { remove(_execucoes, chave); }
-    db::salvar(_dir, "ordens", _ordens);
-    db::salvar(_dir, "etapas", _execucoes);
+    db::apagar(_dir, "ordens", chave);
+    db::apagar(_dir, "etapas", chave);
     return true;
 }
 
 pub fn restaurar_ativa(OrdemProducao op, etp::Execucao ex) -> bool ={
     string chave = to_string(op.id);
     _ordens[chave] = json_encode(op);
+    db::gravar(_dir, "ordens", chave, _ordens[chave]);
     _execucoes[chave] = json_encode(ex);
-    db::salvar(_dir, "ordens", _ordens);
-    db::salvar(_dir, "etapas", _execucoes);
+    db::gravar(_dir, "etapas", chave, _execucoes[chave]);
     return true;
 }
 

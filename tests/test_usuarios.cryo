@@ -3,6 +3,7 @@
 
 import "../src/nucleo/contrato.cryo"  as k;
 import "../src/nucleo/persist.cryo"   as db;
+import "apoio.cryo"                    as apoio;
 import "../src/nucleo/usuarios.cryo"  as usuarios;
 import "../src/nucleo/seguranca.cryo" as seg;
 
@@ -12,7 +13,7 @@ const string SENHA = "chave-de-fenda 9";
 fn _zerar() ={
     if (!is_dir("build")) { make_dir("build"); }
     if (!is_dir(DIR)) { make_dir(DIR); }
-    if (file_exists(db::caminho(DIR, "usuarios"))) { delete_file(db::caminho(DIR, "usuarios")); }
+    apoio::limpar(DIR);
     usuarios::abrir(DIR, 12);
     seg::configurar("");
 }
@@ -62,16 +63,22 @@ test fn primeiro_usuario_fecha_o_acesso_aberto() ={
     // Reinício: continua fechado.
     usuarios::abrir(DIR, 12);
     assert(!seg::modo_aberto(), "fechado depois de reiniciar");
-    // Arquivo esvaziado não reabre o acesso.
-    write_file(db::caminho(DIR, "usuarios"), "");
+    // Conta apagada por fora não reabre o acesso.
+    db::apagar(DIR, "usuarios", "ana");
     usuarios::abrir(DIR, 12);
-    assert(!seg::modo_aberto() && _quem("") == "", "arquivo vazio não volta ao modo dev");
+    assert(!seg::modo_aberto() && _quem("") == "", "banco esvaziado não volta ao modo dev");
+    // Nem um arquivo da versão em JSON que ficou vazio.
+    apoio::limpar(DIR);
+    write_file(db::caminho_antigo(DIR, "usuarios"), "");
+    usuarios::abrir(DIR, 12);
+    assert(!seg::modo_aberto() && _quem("") == "", "arquivo antigo vazio não volta ao modo dev");
 }
 
 test fn senha_e_token_nao_ficam_gravados() ={
     _admin();
     string t = _token(_entrar("ana", SENHA, now_ms()));
-    string arq = read_file(db::caminho(DIR, "usuarios"));
+    string arq = json_encode(db::carregar(DIR, "usuarios"));
+    assert(contains(arq, "ana"), "gravada");
     assert(!contains(arq, SENHA) && !contains(arq, t), "nem senha nem token no disco");
     string lista = usuarios::rotear("/usuarios", _req("GET", "", "", "ana", "admin")).corpo;
     assert(contains(lista, "\"ana\"") && !contains(lista, "hash") && !contains(lista, "sal\""), "lista sem hash: " + lista);

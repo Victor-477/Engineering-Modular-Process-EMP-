@@ -4,6 +4,7 @@
 import "../src/nucleo/contrato.cryo"               as k;
 import "../src/nucleo/eventos.cryo"                as ev;
 import "../src/nucleo/persist.cryo"                as db;
+import "apoio.cryo" as apoio;
 import "../src/modulos/cadastros/cadastros.cryo"     as cadastros;
 import "../src/modulos/manutencao/manutencao.cryo"   as manutencao;
 
@@ -35,9 +36,7 @@ fn _preparar(string caso) -> string ={
     if (!is_dir("build/test_manutencao")) { make_dir("build/test_manutencao"); }
     string dir = "build/test_manutencao/" + caso;
     if (!is_dir(dir)) { make_dir(dir); }
-    for (string c in ["postos", "paradas", "planos", "historico"]) {
-        if (file_exists(db::caminho(dir, c))) { delete_file(db::caminho(dir, c)); }
-    }
+    apoio::limpar(dir);
 
     // Postos
     map<string,string> pts = {};

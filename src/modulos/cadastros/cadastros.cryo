@@ -136,7 +136,7 @@ fn _salvar_produto(k::Requisicao r) -> k::Resposta ={
         tipo: tipo
     };
     _produtos[codigo] = json_encode(p);
-    if (!db::salvar(_dir, "produtos", _produtos)) {
+    if (!db::gravar(_dir, "produtos", codigo, _produtos[codigo])) {
         return k::erro(500, "falha ao gravar produtos");
     }
     ev::publicar("produto.salvo", "cadastros", "codigo=" + url_encode(codigo));
@@ -162,7 +162,7 @@ fn _salvar_componente(k::Requisicao r) -> k::Resposta ={
     }
     nova = concat(nova, [ItemEstrutura { componente: comp, quantidade: qtd, etapa: etapa }]);
     _estrutura[pai] = json_encode(nova);
-    if (!db::salvar(_dir, "estrutura", _estrutura)) {
+    if (!db::gravar(_dir, "estrutura", pai, _estrutura[pai])) {
         return k::erro(500, "falha ao gravar estrutura");
     }
     ev::publicar("estrutura.alterada", "cadastros", "produto=" + url_encode(pai));

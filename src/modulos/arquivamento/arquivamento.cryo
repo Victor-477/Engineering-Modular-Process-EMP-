@@ -84,9 +84,7 @@ map<string,string> _ordens_arquivadas = {};
 map<string,string> _etapas_arquivadas = {};
 map<string,string> _config = {};
 
-fn _salvar_tudo() -> bool ={
-    db::salvar(_dir, "ordens_arquivadas", _ordens_arquivadas);
-    db::salvar(_dir, "etapas_arquivadas", _etapas_arquivadas);
+fn _salvar_config() -> bool ={
     db::salvar(_dir, "config_arquivamento", _config);
     return true;
 }
@@ -143,14 +141,16 @@ pub fn arquivar_op(int id, string motivo, string usuario) -> string ={
 
     string s_id = to_string(id);
     _ordens_arquivadas[s_id] = json_encode(oa);
+    db::gravar(_dir, "ordens_arquivadas", s_id, _ordens_arquivadas[s_id]);
     _etapas_arquivadas[s_id] = json_encode(ex);
+    db::gravar(_dir, "etapas_arquivadas", s_id, _etapas_arquivadas[s_id]);
 
     int tot_arq = parse_int(_config["total_arquivadas"]) ?? 0;
     tot_arq = tot_arq + 1;
     _config["total_arquivadas"] = to_string(tot_arq);
     _config["ultimo_arquivamento"] = to_string(agora);
 
-    _salvar_tudo();
+    _salvar_config();
 
     // Expulsa da produção ativa para acelerar queries operacionais
     producao::remover_ativa(id);
@@ -230,10 +230,12 @@ pub fn desarquivar_op(int id) -> string ={
     producao::restaurar_ativa(op, ex);
 
     remove(_ordens_arquivadas, s_id);
+    db::apagar(_dir, "ordens_arquivadas", s_id);
     if (has(_etapas_arquivadas, s_id)) {
         remove(_etapas_arquivadas, s_id);
+        db::apagar(_dir, "etapas_arquivadas", s_id);
     }
-    _salvar_tudo();
+    _salvar_config();
 
     ev::publicar("arquivamento.op_desarquivada", "arquivamento", "op=" + to_string(id)
         + "&produto=" + url_encode(op.produto)

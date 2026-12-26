@@ -8,6 +8,7 @@
 
 import "../src/nucleo/contrato.cryo"                     as k;
 import "../src/nucleo/persist.cryo"                      as db;
+import "apoio.cryo"                                      as apoio;
 import "../src/nucleo/registro.cryo"                     as reg;
 import "../src/modulos/catalogo.cryo"                    as catalogo;
 import "../src/modulos/producao/producao.cryo"           as producao;
@@ -18,12 +19,6 @@ const string DIR = "build/test_integracao";
 bool _no_ar = false;
 
 fn _iniciar(fn(string)->bool f, string dir) -> bool ={ return f(dir); }
-
-fn _limpar(string dir) ={
-    for (string nome in list_dir(dir)) {
-        if (ends_with(nome, ".json")) { delete_file(dir + "/" + nome); }
-    }
-}
 
 fn _req(string metodo, string caminho, string query, string corpo) -> k::Resposta ={
     k::Resposta r = reg::despachar(caminho, k::Requisicao {
@@ -51,9 +46,10 @@ fn _subir() ={
     _no_ar = true;
     if (!is_dir("build")) { make_dir("build"); }
     if (!is_dir(DIR)) { make_dir(DIR); }
+    apoio::limpar(DIR);
     int n = 0;
     for (k::Modulo m in catalogo::todos()) {
-        if (is_dir(DIR + "/" + m.id)) { _limpar(DIR + "/" + m.id); }
+        if (is_dir(DIR + "/" + m.id)) { apoio::limpar(DIR + "/" + m.id); }
         assert(len(reg::registrar(m)) == 0, "registrar " + m.id);
         n = n + 1;
     }
@@ -97,7 +93,7 @@ test fn conclusao_nao_marca_custo_como_fechado() ={
     int op = _op_liberada("PRENSA", "10");
     _post("/api/producao/apontar", "id=" + to_string(op), "boa=10&refugo=0");
     assert(producao::ordem(op).status == "CONCLUIDA", "OP concluída");
-    assert(file_exists(DIR + "/custos/fechamentos.json"), "apuração preliminar gravada ao concluir");
+    assert(len(keys(db::carregar(DIR + "/custos", "fechamentos"))) > 0, "apuração preliminar gravada ao concluir");
     string a = _get("/api/custos/op", "id=" + to_string(op));
     assert(contains(a, "\"fechada\":false"), "só /fechar encerra: " + a);
     _post("/api/custos/fechar", "op=" + to_string(op), "");

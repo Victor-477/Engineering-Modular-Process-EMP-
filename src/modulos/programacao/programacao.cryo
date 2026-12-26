@@ -350,7 +350,7 @@ fn _priorizar(k::Requisicao r) -> k::Resposta ={
     if (op_id <= 0) { return k::erro(422, "op é obrigatório"); }
 
     _prioridades[to_string(op_id)] = to_string(prioridade);
-    db::salvar(_dir, "prioridades", _prioridades);
+    db::gravar(_dir, "prioridades", to_string(op_id), _prioridades[to_string(op_id)]);
     return k::ok("{\"op\":" + to_string(op_id) + ",\"prioridade\":" + to_string(prioridade) + "}");
 }
 

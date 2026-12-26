@@ -2,6 +2,21 @@
 
 ## Não lançado
 
+### Novo — banco de dados SQLite (v0.4.0)
+- **Tudo passa a ser gravado em `dados/emp.db`**, no lugar de um `.json` por coleção.
+  Os dados existentes são importados na primeira subida; os `.json` ficam como cópia.
+- **Uma operação entra inteira ou não entra**: apontar produção, baixar material,
+  gerar lote e registrar a auditoria são uma transação só, confirmada antes da resposta.
+- Um segundo `emp.exe` sobre a mesma pasta de dados é recusado ao subir.
+- `POST /api/sistema/backup` (cópia com o sistema no ar) e
+  `GET /api/sistema/auditoria`, ambos só para admin. Os antigos `dados/auditoria/*.log`
+  continuam no lugar, mas não são mais escritos.
+- Com 50 mil movimentos, uma entrada de estoque caiu de ~130 ms para ~1,6 ms.
+- Coleta: a leitura descartada ao passar de 100 nem sempre era a mais antiga.
+- **Exige as natives 126-133 do toolchain** (branch `claude/sqlite-e-certificado`), e
+  os plugins também passam a sair por `cryoc bundle`.
+- `tests/test_persist.cryo` (5 casos).
+
 ### Novo — usuários, senhas e sessões (v0.3.0)
 - **Login no painel e no terminal**, no lugar do campo de token. Tela **Usuários**
   (admin): criar, mudar perfil, desativar, redefinir senha. Criar o primeiro

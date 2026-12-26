@@ -254,7 +254,7 @@ pub fn pedidos_abertos() -> Pedido[] ={
 
 fn _gravar(Pedido p) -> bool ={
     _pedidos[to_string(p.id)] = json_encode(p);
-    return db::salvar(_dir, "pedidos", _pedidos);
+    return db::gravar(_dir, "pedidos", to_string(p.id), _pedidos[to_string(p.id)]);
 }
 
 fn _ler_op(int op) -> OpPedido ={
@@ -263,7 +263,7 @@ fn _ler_op(int op) -> OpPedido ={
 
 fn _gravar_op(OpPedido o) -> bool ={
     _ops[to_string(o.op)] = json_encode(o);
-    return db::salvar(_dir, "ops", _ops);
+    return db::gravar(_dir, "ops", to_string(o.op), _ops[to_string(o.op)]);
 }
 
 fn _nome_cliente(string codigo) -> string ={
@@ -413,7 +413,7 @@ fn _salvar_cliente(k::Requisicao r) -> k::Resposta ={
         endereco: form::campo(f, "endereco")
     };
     _clientes[codigo] = json_encode(c);
-    if (!db::salvar(_dir, "clientes", _clientes)) { return k::erro(500, "falha ao gravar clientes"); }
+    if (!db::gravar(_dir, "clientes", codigo, _clientes[codigo])) { return k::erro(500, "falha ao gravar clientes"); }
     return k::criado(_clientes[codigo]);
 }
 

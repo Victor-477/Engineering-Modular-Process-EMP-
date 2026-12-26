@@ -95,7 +95,7 @@ Todas as 10 fases modulares planejadas inicialmente foram integralmente implemen
 
 Contabilidade fiscal/SPED, folha de pagamento, NF-e, multiempresa e
 alta disponibilidade (cluster). São possíveis mais tarde como plugins, mas
-dependem de criptografia/TLS (L-04) e de banco de dados (L-02).
+dependem de criptografia/TLS (L-04) e de banco de dados (L-02, feito).
 
 ## 3. Arquitetura
 
@@ -118,7 +118,7 @@ dependem de criptografia/TLS (L-04) e de banco de dados (L-02).
 │        └──────────────────────┴──────► eventos (fila) ─┘                   │       │
 │                                         │ drenar após responder            │       │
 │   persist (JSON atômico por coleção)    │ entrega a quem assina            │       │
-│   auditoria (arquivos imutáveis)        └──────────────────────────────────┤       │
+│   auditoria (tabela do banco)           └──────────────────────────────────┤       │
 └────────────────────────────────────────────────────────────────────────────┼───────┘
                                                                              │ HTTP localhost
                                                          ┌───────────────────▼───────┐
@@ -244,7 +244,6 @@ Engineering-Modular-Process-EMP-/
 │   │   ├── eventos.cryo       fila de eventos e casamento de assinaturas
 │   │   ├── seguranca.cryo     quem é: sessão ou token de integração (RBAC)
 │   │   ├── usuarios.cryo      contas, senhas (PBKDF2) e sessões
-│   │   ├── auditoria.cryo     trilha de auditoria em arquivos imutáveis
 │   │   ├── persist.cryo       coleções JSON com gravação atômica
 │   │   ├── form.cryo          leitura segura de form-urlencoded e números
 │   │   ├── plugins.cryo       descoberta de plugins, proxy HTTP, disjuntor
@@ -323,35 +322,29 @@ C:\EMP\
 │   ├── compras.plugin
 │   └── qualidade.plugin
 └── dados\                     criado na primeira execução
-    ├── cadastros\produtos.json  estrutura.json  postos.json
-    ├── roteiros\operacoes.json  roteiros.json  capacidades.json
-    ├── producao\ordens.json  etapas.json
-    ├── pedidos\clientes.json  pedidos.json  ops.json
-    ├── estoque\saldos.json  posicoes.json  enderecos.json  movimentos.json  reposicao.json  ops_abertas.json
-    ├── manutencao\paradas.json  preventivas.json
-    ├── indicadores\intervalos.json  apontamentos.json  estado.json
-    ├── programacao\prioridades.json
-    ├── lotes\lotes.json  genealogia.json  expedicoes.json
-    ├── custos\padrao.json  taxas.json  fechamentos.json
-    ├── turnos\turnos.json  operadores.json  alocacoes.json
-    ├── relatorios\historico.json
-    ├── coleta\dispositivos.json  leituras.json
-    ├── arquivamento\ordens_arquivadas.json  etapas_arquivadas.json  config.json
-    ├── compras\fornecedores.json  pedidos.json
-    ├── qualidade\ncs.json
-    └── auditoria\<ms>-<seq>.log
+    ├── emp.db                 banco do núcleo e dos módulos internos (SQLite)
+    ├── backup\emp-<ms>.db     cópias feitas por POST /api/sistema/backup
+    ├── compras\compras.db     banco de cada plugin
+    ├── qualidade\qualidade.db
+    └── <módulo>\*.json        só em instalação antiga: já importados, ficam como cópia
 ```
 
 ## 6. Dados e persistência
 
-- Cada coleção é um objeto JSON `id → registro` em `dados/<modulo>/<colecao>.json`.
-- Toda gravação usa `write_file_atomic` (arquivo temporário + rename): uma queda de
-  energia no meio da escrita deixa a versão anterior intacta.
-- O estado fica em memória (estado de módulo) e é recarregado no `iniciar`.
-- Ids continuam crescendo após reinício (`persist::maior_id`).
-- **Limites conhecidos** (L-02): cada gravação regrava a coleção inteira, não há
-  índice, transação entre coleções nem trava de arquivo. Dimensionado para
-  milhares de registros por coleção. Backup = copiar `dados\` com o serviço parado.
+- Um banco SQLite por processo: `dados/emp.db` no núcleo, um para cada plugin.
+  Cada registro é uma linha `(módulo, coleção, chave, valor JSON)`; dá para consultar
+  de fora, com o EMP parado, usando `json_extract(valor, '$.campo')`.
+- O estado continua em memória e é recarregado no `iniciar`; a gravação manda ao
+  banco só a chave que mudou (`persist::gravar`/`apagar`).
+- **Uma requisição e tudo o que os eventos dela provocam são uma transação**,
+  confirmada antes da resposta. Se algo falha, banco e memória voltam ao que eram e a
+  resposta é 500. `synchronous=FULL`: o que foi respondido sobrevive a queda de energia.
+- O banco fica travado pelo processo: segunda instância não sobe.
+- Coleções `.json` da versão anterior são importadas uma vez e ficam como cópia.
+- Medido com 50 mil movimentos: entrada de estoque em ~1,6 ms (era ~130 ms, porque
+  regravava o arquivo inteiro sem garantia de disco); subida em ~0,5 s.
+- **Limites**: tudo cabe em memória. Plugins têm transação própria: se o núcleo desfaz
+  uma operação depois de entregar o evento, o plugin já o processou.
 
 ## 7. Segurança
 
@@ -363,8 +356,8 @@ C:\EMP\
 | Tentativas | 5 erros seguidos → login bloqueado por 5 min; login inexistente responde igual | Por login, não por endereço: dá para bloquear um colega de propósito |
 | Integrações | `ERP_TOKENS`, em texto ou `sha256:<hash>:usuario:perfil` | Sem validade nem revogação sem reiniciar |
 | Autorização | Leitura: autenticado. Escrita: perfil ∈ `perfis_escrita` do módulo | Granularidade por módulo, não por rota |
-| Modo dev | Sem usuários **e** sem `ERP_TOKENS` → tudo liberado como `dev:admin`, com aviso no console e na tela Usuários. Criar o primeiro admin encerra; arquivo de usuários vazio não reabre | Nunca usar em produção |
-| Auditoria | Todo login (aceito ou recusado) e toda escrita bem-sucedida: ms, usuário, método+rota, query | Cada linha vai ao disco na hora (segmento de até 20 linhas regravado); matar o processo não perde nada já registrado |
+| Modo dev | Sem usuários **e** sem `ERP_TOKENS` → tudo liberado como `dev:admin`, com aviso no console e na tela Usuários. Criar o primeiro admin encerra; esvaziar a tabela de usuários não reabre | Nunca usar em produção |
+| Auditoria | Todo login (aceito ou recusado) e toda escrita bem-sucedida: ms, usuário, método+rota, query | Tabela do banco, na mesma transação da operação; só admin lê (`GET /api/sistema/auditoria`) |
 | Transporte | HTTP puro | Sem TLS no servidor nativo: usar proxy reverso HTTPS (L-04) |
 | Entrada | form-urlencoded validado; números validados por `form::eh_numero` | `json_decode` aborta a VM (L-05) — não usado em entrada externa |
 | Plugins | Só via HTTP local; manifesto chave=valor; prefixo obrigatório `/api/` | Plugin roda com os mesmos privilégios do usuário do serviço |
@@ -432,15 +425,15 @@ Legenda — **Verificado**: reproduzido durante a construção deste esqueleto.
 | ID | Lacuna | Evidência | Impacto no ERP | Contorno usado no esqueleto | Prioridade |
 |---|---|---|---|---|---|
 | **L-01** | ✅ *Corrigido em `Cryo` af8eb26 (otimizador e inliner) e `Burnout` 8cf4104 (testes pyro/go/node); reprodução original conferida no EMP. As funções-ponte `_chamar_*` do registro continuam válidas, só deixaram de ser obrigatórias.* Original: o otimizador AST **apaga** uma variável local do tipo função cujo único uso é uma chamada (`fn(T)->R h = m.f; h(x);`) — gera código que referencia `h` inexistente | Verificado (pyro e node; some com `--no-opt`). Causa: `_read_counts` em `Cryo/optimize.py` conta só `Identifier`, não o nome de um `Call` | Despacho dinâmico de módulos — o coração da arquitetura — quebra em silêncio. `pyro build` não tem `--no-opt` | Chamar sempre via **parâmetro** (`_chamar_rotear(f, r)`) | **Crítica** |
-| **L-02** | Sem banco de dados, índices, transações, travas de arquivo | Código (tabela de natives) | Regravação O(n) por escrita; saldo e histórico podem divergir se a 2ª gravação falhar; duas instâncias corrompem dados | JSON por coleção + `write_file_atomic` | **Crítica** para escala |
-| **L-03** | Sem *append* em arquivo | Código | Log/auditoria exige regravar tudo | Segmentos de até N linhas: o atual é regravado a cada linha, os fechados nunca mais mudam | Média |
+| **L-02** | 🟡 *Implementado na branch `claude/sqlite-e-certificado` do toolchain: `db_open`, `db_exec`, `db_query` e `db_close` (SQLite embutido na VM Go, sem cgo). O EMP grava tudo por elas. Só existem na VM Go; o runtime C, go e node recusam na compilação.* Original: Sem banco de dados, índices, transações, travas de arquivo | Código (tabela de natives) | Regravação O(n) por escrita; saldo e histórico podem divergir se a 2ª gravação falhar; duas instâncias corrompem dados | JSON por coleção + `write_file_atomic` | **Crítica** para escala |
+| **L-03** | ✅ *Contornado: a auditoria é uma tabela do banco, na mesma transação da operação.* Original: Sem *append* em arquivo | Código | Log/auditoria exige regravar tudo | Segmentos de até N linhas: o atual é regravado a cada linha, os fechados nunca mais mudam | Média |
 | **L-04** | 🟡 *Na `dev` da linguagem há `sha256`, `hmac_sha256`, `random_token`, `constant_time_eq` e `pbkdf2_sha256`, e o EMP passou a usá-los (usuários, senhas e sessões). Continuam: **servidor sem TLS** e `pbkdf2_sha256` ausente do runtime C, por isso o `emp.exe` sai por `cryoc bundle`.* Original: Sem hash (SHA-256/bcrypt), HMAC, aleatório criptográfico, comparação em tempo constante; servidor sem TLS | Código | Tokens/senhas em texto puro; sessão não assinável; tráfego em claro na rede da fábrica | Tokens fixos em variável de ambiente; proxy HTTPS externo | **Crítica** |
 | **L-05** | 🟡 *2026-10-28: `json_valid(s)` (Cryo, desaçucarado no parser como `parse_int`) diz se `json_decode(s)` é seguro, sem abortar, em todos os backends; conferido contra o `encoding/json` do Go (o motor mais estrito) com 400 documentos mutados: 0 aprovados que o Go recusa. Exemplo em `Cryo/examples/example_json_valid.cryo`. Continuam: `json_decode` ainda aborta se chamado sem a guarda; `as T` ainda não valida tipos; o decodificador do **runtime C** é permissivo (aceita JSON inválido e não trata `\u`, `\b`, `\f`) — diverge do Go, não corrigido porque não há compilador C nesta máquina para verificar.* 🟡 *`to_int`/`to_number` têm o mesmo defeito (abortam em texto inválido, sem captura); `parse_int`/`parse_number` (Cryo ad3c869) devolvem opcional e o EMP v0.2 passou a usá-los em toda entrada externa.* Original: `json_decode` em texto inválido **aborta a VM e o `try/catch` não captura**; `as T` **não valida** (campo ausente vira `null`, `"codigo":5` entra como int em campo `string`) | Verificado | Um POST malformado derrubaria o servidor inteiro; dados de tipo errado persistidos em silêncio | Entrada externa só em form-urlencoded; JSON só para dados que o próprio ERP gravou | **Crítica** |
 | **L-06** | Sem carregamento dinâmico de código (carregar `.pyro`/DLL em runtime) | Código | Módulo interno exige recompilar o núcleo | Plugins como processos HTTP | Alta |
 | **L-07** | ✅ *Corrigido no toolchain (Cryo 3fed190, Burnout 24d7f54); conferido em 2026-11-07: `o.status = "LIBERADA"` e `o.qtd = o.qtd + 5` dão o mesmo resultado em pyro, go e node. O EMP **mantém** as funções `_com(...)` de propósito: structs têm semântica de referência (documentada; `b = a; b.s = "X"` muda `a` também, igual em pyro, go e node), e `_com` cria um valor novo sem mexer na OP/etapa que o chamador ainda guarda.* **Sem atribuição a campo de struct** (`op.status = "X"` é erro de sintaxe) | Verificado | Toda mudança de estado reconstrói a struct campo a campo; esquecer um campo zera o dado | Funções `_com(...)` que reconstroem a struct num só lugar | Alta |
 | **L-08** | 🟡 *2026-11-07: no `.exe` empacotado (`cryoc bundle`, VM Go) o log não se perde: processo morto com `Stop-Process` depois do primeiro `print` e a linha estava no arquivo. O `.exe` AOT C não foi conferido de novo (sem compilador C nesta máquina). Continuam faltando sinais, desligamento gracioso e timers. A auditoria do EMP deixou de depender disso: cada linha é gravada na hora (conferido: 5 linhas no disco após matar o `emp.exe`).* Sem tratamento de sinais / desligamento gracioso / timers; `print` de um `.exe` redirecionado é **bufferizado e perdido** ao matar o processo | Verificado (log vazio após `Stop-Process`) | Serviço sem log observável; buffer de auditoria perdido ao parar o serviço | Buffer pequeno de auditoria; nenhum para o log | Alta |
 | **L-09** | 🟡 *Parcial — timeout e limites corrigidos em `Pyro` 2274a72: a requisição precisa chegar inteira em `PYRO_HTTP_TIMEOUT_MS` (padrão 10 s), cabeçalhos até 64 KB, corpo até 64 MB. Reconferido no `emp.exe`: uma conexão ociosa custa o prazo configurado (2 s com `PYRO_HTTP_TIMEOUT_MS=2000`) em vez de travar para sempre. Continuam: servidor sequencial e sem cabeçalhos de resposta.* Original: servidor HTTP **sequencial**, sem *timeout* de leitura, buffer de requisição de 64 KB, path/query truncados em 2048 bytes, sem cabeçalhos de resposta além de `Content-Type` (sem CORS, cookies, `Cache-Control`, `Content-Disposition`) | Código (`http_read_request`, `pyro_runtime.c`) + verificado (plugin parado custa ~2 s **a todas** as requisições) | Um cliente que conecta e não envia nada **congela a fábrica inteira**; uploads > 64 KB truncados; sem download de relatórios com nome | Disjuntor nos plugins; nenhum para clientes lentos | **Crítica** |
-| **L-10** | Sem fila/mensageria durável | Projeto | Eventos em memória se perdem num crash entre a resposta e a drenagem (ex.: apontamento gravado, backflush não) | Drenagem imediata após cada resposta | Alta |
+| **L-10** | ✅ *Resolvido no EMP: os eventos são drenados dentro da transação da requisição, antes da resposta. Conferido com `kill -9` durante a carga e com disco cheio.* Original: Sem fila/mensageria durável | Projeto | Eventos em memória se perdem num crash entre a resposta e a drenagem (ex.: apontamento gravado, backflush não) | Drenagem imediata após cada resposta | Alta |
 | **L-11** | 🟡 *Overflow corrigido no toolchain (Pyro 80c2a7e "fail-fast int overflow on every engine"): `INT64_MAX + 1` agora aborta com `Overflow: integer addition` em vez de virar negativo; conferido na VM em 2026-10-28. O tipo decimal continua faltando.* Sem tipo decimal; `number` é binário (`0.1 + 0.2 = 0.30000000000000004`); **overflow de `int` dá a volta em silêncio na VM/AOT** (`INT64_MAX + 1` → negativo; ISSUES/27 aberta) | Verificado | Custos e valores com erro de arredondamento; contadores/somatórios corrompidos sem erro | `round(x*100)/100` na exibição | **Crítica** para custos |
 | **L-12** | Sem data/hora de calendário: só `now_ms()`; sem formatar/parsear datas, fuso, dia da semana | Código | Turnos, relatórios diários, prazos de OP, MRP com datas | Epoch em ms; formatação no navegador | Alta |
 | **L-13** | ✅ *Corrigido em `Burnout` 9d0a2f1 e `Cryo` f60ce96/4bb524c; `tests/test_eventos.cryo` roda com `cryoc test` no `build.ps1`.* Original: `cryoc test` **não resolve imports com namespace** (o executor chama `_compile_resolved` sem `resolve_modules` — `Burnout/testrunner.py:150`); além disso `assert(ns::f())` de topo dá "unknown function" | Verificado (31 erros num arquivo que compila normalmente) | `test fn` inutilizável para um projeto multi-módulo | Programa de testes comum com harness próprio | Alta |
@@ -453,8 +446,9 @@ Legenda — **Verificado**: reproduzido durante a construção deste esqueleto.
 | **L-20** | Sem regex, compressão, geração de PDF/XLSX | Código | Validações complexas e relatórios formatados | CSV/JSON; impressão pelo navegador | Baixa |
 | **L-21** | Sem integração com o Service Control Manager do Windows | Código | Não roda como serviço sozinho | NSSM/WinSW | Média |
 | **L-22** | O servidor nativo só escuta **IPv4** (`INADDR_ANY`), e por ser sequencial fica preso nas conexões especulativas que o navegador abre e não usa | Verificado: pelo navegador, `localhost` → 260–320 ms por requisição e 669 ms por atualização do painel; `127.0.0.1` → 12–20 ms e 67 ms. Um curl esperou 2,8 s atrás de uma conexão ociosa do navegador | Painel lento se aberto por `localhost`; picos de espera de até `PYRO_HTTP_TIMEOUT_MS` | Acessar por IP; `PYRO_HTTP_TIMEOUT_MS` 1000–2000 | Média |
-| **L-23** | **Campo inexistente de struct não é erro**: `e.corpo` compila mesmo que `Evento` só tenha `dados`, e literal com campo a mais ou a menos também; em execução o valor é nulo | Verificado em 2026-12-26 (Burnout/Cryo `dev`): 9 acessos assim no EMP, em 5 módulos, com as suítes verdes | Módulos inteiros param de funcionar sem erro nem log | `tools/verificar_campos.py` no `build.ps1` (textual, não segue `a.b.c`) | **Crítica** |
-| **L-24** | O runtime C do `dev` não compila: `pyro_runtime.c:3815` usa `items`, que `RcArray` não tem, e há um inicializador inválido em `:3924` | Verificado em 2026-12-26 com gcc no Linux (`Pyro` 6eb57a0): nem um programa de uma linha gera executável por AOT C | A rota AOT C do `build.ps1` falha com esse `dev` | `cryoc bundle` (VM Go) | Alta |
+| **L-23** | 🟡 *2026-12-26: na `dev`, acesso a campo inexistente virou erro de compilação. Continua: literal **sem** um dos campos (`A { x: 1 }` com `y` declarado) compila sem aviso.* Original: **Campo inexistente de struct não é erro**: `e.corpo` compila mesmo que `Evento` só tenha `dados`, e literal com campo a mais ou a menos também; em execução o valor é nulo | Verificado em 2026-12-26 (Burnout/Cryo `dev`): 9 acessos assim no EMP, em 5 módulos, com as suítes verdes | Módulos inteiros param de funcionar sem erro nem log | `tools/verificar_campos.py` no `build.ps1` (textual, não segue `a.b.c`) | **Crítica** |
+| **L-24** | ✅ *Corrigido na `dev` (`Pyro` dd1633b): compila com gcc no Linux.* Original: O runtime C do `dev` não compila: `pyro_runtime.c:3815` usa `items`, que `RcArray` não tem, e há um inicializador inválido em `:3924` | Verificado em 2026-12-26 com gcc no Linux (`Pyro` 6eb57a0): nem um programa de uma linha gera executável por AOT C | A rota AOT C do `build.ps1` falha com esse `dev` | `cryoc bundle` (VM Go) | Alta |
+| **L-25** | `json_valid(s)` é quadrático no tamanho do texto | Verificado em 2026-12-26: num JSON de 10,8 MB não terminou em 40 s; `json_decode` do mesmo texto leva 0,15 s | Validar um arquivo grande trava o servidor | `json_valid` do SQLite, por `db_query` | Média |
 
 ## 11. Problemas que podem ocorrer se os recursos não forem criados
 
@@ -464,14 +458,14 @@ Legenda — **Verificado**: reproduzido durante a construção deste esqueleto.
 | Um tablet com Wi-Fi ruim abre a conexão e não completa a requisição | L-09 | ~~ERP congelado para sempre~~ → todos esperam até `PYRO_HTTP_TIMEOUT_MS` (servidor ainda sequencial) | Alta em chão de fábrica — mitigado |
 | Plugin trava (laço infinito, disco cheio) sem fechar a conexão | L-18, L-09 | ~~ERP congela indefinidamente~~ → ERP espera até `PYRO_HTTP_CLIENT_TIMEOUT_MS` por chamada; o disjuntor corta após 3 | Média — mitigado |
 | Plugin cai | L-09 | ~2 s de atraso por chamada até o disjuntor abrir (3 falhas) | Média — mitigado |
-| Queda de energia entre gravar o apontamento e drenar o evento | L-10 | OP mostra produção, mas estoque não deu baixa/entrada: saldo errado | Baixa, mas silenciosa |
-| Falha na 2ª gravação de um movimento | L-02 | Saldo e histórico divergentes | Baixa |
-| Duas instâncias do `emp.exe` apontando para o mesmo `dados\` | L-02 | Última gravação vence; registros perdidos | Média (erro operacional) |
-| Coleção de movimentos cresce (ex.: 200 mil linhas) | L-02 | Cada movimento regrava MBs; resposta lenta, desgaste de disco | Alta em meses de uso |
+| Queda de energia entre gravar o apontamento e drenar o evento | L-10 | ~~OP mostra produção, mas estoque não deu baixa/entrada: saldo errado~~ → resolvido com o banco (§6) | Baixa, mas silenciosa |
+| Falha na 2ª gravação de um movimento | L-02 | ~~Saldo e histórico divergentes~~ → resolvido com o banco (§6) | Baixa |
+| Duas instâncias do `emp.exe` apontando para o mesmo `dados\` | L-02 | ~~Última gravação vence; registros perdidos~~ → resolvido com o banco (§6) | Média (erro operacional) |
+| Coleção de movimentos cresce (ex.: 200 mil linhas) | L-02 | ~~Cada movimento regrava MBs; resposta lenta, desgaste de disco~~ → resolvido com o banco (§6) | Alta em meses de uso |
 | Somatórios de custo/quantidade em `number` | L-11 | Centavos divergentes em relatórios e fechamento | Alta |
 | Contador inteiro passa de 2⁶³ ou multiplicação grande | L-11 | Valor negativo sem erro (VM não verifica overflow) | Baixa, grave |
 | Senha ou sessão capturada na rede (HTTP em claro) | L-04 | Acesso com perfil de outro usuário | Média sem proxy HTTPS |
-| Serviço parado/reiniciado pelo Windows | L-08 | Últimas linhas de auditoria e todo o log perdidos | Alta |
+| Serviço parado/reiniciado pelo Windows | L-08 | ~~Auditoria perdida~~ → gravada com a operação; o log depende do redirecionamento | Baixa — mitigado |
 | Variável local de tipo função em código novo de módulo | L-01 | Compila, e em runtime "função desconhecida" ou comportamento errado | Alta para quem não conhece a armadilha |
 | Necessidade de contar peças direto do CLP | L-19 | Impossível sem um gateway escrito em outra linguagem (fere R1) | Alta em OEE |
 | Relatório por turno/dia | L-12 | Cálculo de calendário manual em ms, propenso a erro de fuso/horário de verão | Alta |
@@ -487,15 +481,14 @@ cabeçalhos de resposta HTTP (L-09), L-07 (atribuição a campo), L-08
 `decimal`).
 
 **Fase B — ERP v0.2.** Testes de integração HTTP; reconciliação de estoque a partir
-dos movimentos; journal de eventos persistido (contorno de L-10); painel com
+dos movimentos; painel com
 formulários; módulo de rastreabilidade de lotes.
 
 **Fase C — Linguagem (capacidades).** Data/hora de calendário (L-12), hash/HMAC/TLS
 (L-04), servidor HTTP concorrente ou com `spawn` por conexão, append em arquivo,
 sockets TCP (base para Modbus/MQTT — L-19), integração com serviço Windows.
 
-**Fase D — ERP v1.0.** PCP/MRP, OEE com coleta de máquina, manutenção, compras;
-avaliar banco embarcado (SQLite via biblioteca nativa no runtime) para L-02.
+**Fase D — ERP v1.0.** PCP/MRP, OEE com coleta de máquina, manutenção, compras.
 
 ## 13. O que foi verificado de fato
 

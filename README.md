@@ -144,12 +144,29 @@ senha provisória, mostrada uma vez, e escolhem a própria no primeiro acesso.
 - O servidor não tem TLS: fora de uma rede confiável, ponha um proxy HTTPS na
   frente, senão a senha passa em claro.
 
+### Dados e cópia de segurança
+
+Tudo fica num banco SQLite, `dados\emp.db` (cada plugin tem o seu:
+`dados\compras\compras.db`, `dados\qualidade\qualidade.db`).
+
+- **Vindo da versão em JSON**: nada a fazer. Na primeira vez que a nova versão sobe,
+  os `.json` de `dados\` são importados e ficam onde estão, como cópia do que havia.
+  Um arquivo corrompido impede a subida e é apontado pelo nome.
+- **Copiar com o sistema no ar**: `POST /api/sistema/backup` (só admin) grava
+  `dados\backup\emp-<ms>.db`. Não copie o `emp.db` pelo Explorer com o EMP aberto:
+  as últimas gravações estão no `emp.db-wal`. Os plugins não entram nesta cópia.
+- **Restaurar**: pare o EMP, apague `emp.db`, `emp.db-wal` e `emp.db-shm` e ponha a
+  cópia no lugar com o nome `emp.db`.
+- **Uma instância por pasta**: um segundo `emp.exe` sobre os mesmos dados não sobe.
+- **Trilha de auditoria**: `GET /api/sistema/auditoria?n=100&antes=<id>` (só admin).
+- **Disco cheio**: a operação é recusada com erro 500 e nada dela fica pela metade.
+
 ### Variáveis de Ambiente
 
 | Variável | Padrão | Descrição |
 |---|---|---|
 | `ERP_PORTA` | `8080` | Porta HTTP do núcleo do ERP |
-| `ERP_DADOS` | `dados` | Diretório de persistência JSON |
+| `ERP_DADOS` | `dados` | Diretório de dados: banco em `emp.db`, cópias em `backup/` |
 | `ERP_PLUGINS` | `plugins` | Diretório dos manifestos `*.plugin` |
 | `ERP_TOKENS` | vazio | Tokens de integração: `token:usuario:perfil,...` ou `sha256:<hash>:usuario:perfil,...`. Sem tokens **e** sem usuários = **modo dev**, sem autenticação |
 | `ERP_SESSAO_HORAS` | `12` | Validade da sessão sem uso, em horas |
@@ -221,7 +238,7 @@ curl -X POST http://127.0.0.1:8088/api/prompt -d "prompt=status+fabrica"
 
 ## Testes e Verificação
 
-### 1. Testes Unitários Nativos em Cryo (121 testes)
+### 1. Testes Unitários Nativos em Cryo (125 testes)
 Compilados e executados via `cryoc test`:
 ```bash
 python ../Burnout/cryoc.py tests/test_nucleo.cryo --backend pyro --run
@@ -240,6 +257,7 @@ python ../Burnout/cryoc.py test tests/test_coleta.cryo --backend pyro
 python ../Burnout/cryoc.py test tests/test_arquivamento.cryo --backend pyro
 python ../Burnout/cryoc.py test tests/test_integracao.cryo --backend pyro
 python ../Burnout/cryoc.py test tests/test_usuarios.cryo --backend pyro
+python ../Burnout/cryoc.py test tests/test_persist.cryo --backend pyro
 ```
 
 ### 2. Testes de Integração HTTP da Landing Page (11 testes)

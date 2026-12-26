@@ -4,6 +4,7 @@
 import "../src/nucleo/contrato.cryo"           as k;
 import "../src/nucleo/eventos.cryo"            as ev;
 import "../src/nucleo/persist.cryo"            as db;
+import "apoio.cryo" as apoio;
 import "../src/modulos/cadastros/cadastros.cryo" as cadastros;
 import "../src/modulos/roteiros/roteiros.cryo"   as roteiros;
 import "../src/modulos/producao/producao.cryo"   as producao;
@@ -24,9 +25,7 @@ fn _preparar(string caso) -> string ={
     if (!is_dir("build/test_mrp")) { make_dir("build/test_mrp"); }
     string dir = "build/test_mrp/" + caso;
     if (!is_dir(dir)) { make_dir(dir); }
-    for (string c in ["saldos", "posicoes", "movimentos", "enderecos", "reposicao", "ops_abertas", "produtos", "estrutura", "postos", "ordens", "etapas", "pedidos", "clientes", "roteiros", "operacoes", "capacidades"]) {
-        if (file_exists(db::caminho(dir, c))) { delete_file(db::caminho(dir, c)); }
-    }
+    apoio::limpar(dir);
     // Clientes
     map<string,string> cls = {};
     cls["ACME"] = "{\"codigo\":\"ACME\",\"nome\":\"ACME Corp\",\"documento\":\"\",\"contato\":\"\",\"email\":\"\",\"telefone\":\"\",\"endereco\":\"\"}";

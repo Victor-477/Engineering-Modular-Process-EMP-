@@ -1,0 +1,177 @@
+From 0e7fa95fa9d2b29aa356c7b358213860acf15f3c Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Sat, 26 Dec 2026 15:35:09 +0000
+Subject: [PATCH] Declara as nativas db_*, digest_b64, pfx_* e http_request
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_015fJ9rEdUC5NfjFejpZniyy
+---
+ backends.py            |  5 ++++-
+ lib/pyro_ai.cryo       |  2 ++
+ security.py            | 18 +++++++++++++++++-
+ selfhost/codegen.cryo  |  8 ++++++++
+ selfhost/semantic.cryo |  2 ++
+ semantic.py            |  5 ++++-
+ typecheck.py           |  6 ++++--
+ 7 files changed, 41 insertions(+), 5 deletions(-)
+
+diff --git a/backends.py b/backends.py
+index 16c9be4..f87ea6b 100644
+--- a/backends.py
++++ b/backends.py
+@@ -52,6 +52,9 @@ _CALL_TAG = {
+     'sha512': 'crypto', 'pbkdf2_sha256': 'crypto',
+     'aes_gcm_encrypt': 'crypto', 'aes_gcm_decrypt': 'crypto',
+     'base64url_encode': 'crypto', 'base64url_decode': 'crypto',
++    # SQLite, PKCS#12 and mutual TLS: only the Go VM carries them
++    'db_open': 'db', 'db_exec': 'db', 'db_query': 'db', 'db_close': 'db',
++    'digest_b64': 'cert', 'pfx_info': 'cert', 'pfx_sign': 'cert', 'http_request': 'cert',
+     'append_file': 'fs', 'read_file': 'fs', 'write_file': 'fs',
+     'write_file_atomic': 'fs', 'read_bytes': 'fs', 'write_bytes': 'fs',
+     'file_exists': 'fs', 'is_dir': 'fs', 'list_dir': 'fs', 'make_dir': 'fs',
+@@ -84,7 +87,7 @@ _SUPPORTS = {
+              'convfn', 'mathfn', 'mapremove', 'strfn', 'trycatch',
+              'optional', 'cast', 'input', 'json', 'http', 'http_server',
+              'concurrency', 'crypto', 'fs', 'vm_nest', 'polyglot',
+-             'threads', 'gfx'},
++             'threads', 'gfx', 'db', 'cert'},
+     'c':    {'float', 'string', 'array', 'struct', 'enum', 'trycatch', 'mathfn'},
+     'node': {'float', 'string', 'array', 'map', 'struct', 'enum', 'optional',
+              'json', 'cast', 'trycatch', 'convfn', 'mathfn', 'mapremove', 'strfn',
+diff --git a/lib/pyro_ai.cryo b/lib/pyro_ai.cryo
+index 0b0166a..a3ab17f 100644
+--- a/lib/pyro_ai.cryo
++++ b/lib/pyro_ai.cryo
+@@ -105,6 +105,8 @@ pub fn pyro_native_name(int nid) -> string ={
+         114 => "surf_line", 115 => "surf_circle", 116 => "surf_tri", 117 => "surf_blit", 118 => "surf_save_bmp", 119 => "surf_free",
+         120 => "sha512", 121 => "pbkdf2_sha256", 122 => "aes_gcm_encrypt", 123 => "aes_gcm_decrypt",
+         124 => "base64url_encode", 125 => "base64url_decode",
++        126 => "db_open", 127 => "db_exec", 128 => "db_query", 129 => "db_close",
++        130 => "digest_b64", 131 => "pfx_info", 132 => "pfx_sign", 133 => "http_request",
+         _ => "native_" + to_string(nid)
+     };
+ }
+diff --git a/security.py b/security.py
+index b4fcd9b..d25c461 100644
+--- a/security.py
++++ b/security.py
+@@ -47,6 +47,8 @@ _SENSITIVE = {
+                   "comes from untrusted input."),
+     'http_post': ('MEDIUM', 'net-egress',
+                   "http_post() sends data over the network — confirm destination and content."),
++    'http_request': ('MEDIUM', 'net-egress',
++                  "http_request() sends data over the network — confirm destination and content."),
+     'llm':   ('LOW', 'llm-egress',
+               "llm() sends the prompt to an external endpoint (CRYO_LLM_URL)."),
+     'agent': ('LOW', 'llm-egress',
+@@ -66,7 +68,7 @@ _TAINT_SOURCES = {
+     'input', 'input_int', 'input_num', 'pyro_read',
+     'pyro_args', 'pyro_env',
+     'http_get', 'http_post',
+-    'llm', 'agent',
++    'llm', 'agent', 'http_request',
+     # 11.15 — the natives added in 11.6-11.8 are untrusted sources too. Their
+     # absence meant a program built entirely on the newer I/O audited clean.
+     'read_file', 'exec',
+@@ -120,6 +122,20 @@ _TAINT_SINKS = {
+     'delete_file':     (0, 'HIGH', 'tainted-path',
+                         "deletion path coming from untrusted input — a "
+                         "traversal here destroys data rather than leaking it."),
++    'db_open':         (0, 'HIGH', 'tainted-path',
++                        "database path coming from untrusted input — "
++                        "normalize and confine it."),
++    'db_exec':         (1, 'HIGH', 'tainted-sql',
++                        "SQL text built from untrusted input — SQL injection "
++                        "(write `?` in the SQL and pass the value in the "
++                        "parameters array)."),
++    'db_query':        (1, 'HIGH', 'tainted-sql',
++                        "SQL text built from untrusted input — SQL injection "
++                        "(write `?` in the SQL and pass the value in the "
++                        "parameters array)."),
++    'http_request':    (1, 'HIGH', 'tainted-ssrf',
++                        "URL coming from untrusted input — SSRF risk "
++                        "(validate the host against an allowlist)."),
+     'make_dir':        (0, 'MEDIUM', 'tainted-path',
+                         "directory path coming from untrusted input — "
+                         "normalize and confine it."),
+diff --git a/selfhost/codegen.cryo b/selfhost/codegen.cryo
+index a04a71b..3cba308 100644
+--- a/selfhost/codegen.cryo
++++ b/selfhost/codegen.cryo
+@@ -349,6 +349,14 @@ fn nativeId(string name) -> int ={
+     if (name == "aes_gcm_decrypt"){ return 123; }
+     if (name == "base64url_encode"){ return 124; }
+     if (name == "base64url_decode"){ return 125; }
++    if (name == "db_open")     { return 126; }
++    if (name == "db_exec")     { return 127; }
++    if (name == "db_query")    { return 128; }
++    if (name == "db_close")    { return 129; }
++    if (name == "digest_b64")  { return 130; }
++    if (name == "pfx_info")    { return 131; }
++    if (name == "pfx_sign")    { return 132; }
++    if (name == "http_request"){ return 133; }
+     return -1;
+ }
+ // consumes a type annotation at the cursor: primitive/custom IDENT, map<...> /
+diff --git a/selfhost/semantic.cryo b/selfhost/semantic.cryo
+index 46c4719..84c911e 100644
+--- a/selfhost/semantic.cryo
++++ b/selfhost/semantic.cryo
+@@ -90,6 +90,8 @@ fn isBuiltin(string n) -> bool ={
+     if (n == "surf_line" || n == "surf_circle" || n == "surf_tri" || n == "surf_blit" || n == "surf_save_bmp" || n == "surf_free") { return true; }
+     if (n == "sha512" || n == "pbkdf2_sha256" || n == "aes_gcm_encrypt" || n == "aes_gcm_decrypt") { return true; }
+     if (n == "base64url_encode" || n == "base64url_decode") { return true; }
++    if (n == "db_open" || n == "db_exec" || n == "db_query" || n == "db_close") { return true; }
++    if (n == "digest_b64" || n == "pfx_info" || n == "pfx_sign" || n == "http_request") { return true; }
+     if (n == "json_encode" || n == "json_decode") { return true; }
+     if (n == "http_get" || n == "http_post" || n == "sleep") { return true; }
+     if (n == "write_bytes" || n == "read_file" || n == "args" || n == "http_serve") { return true; }
+diff --git a/semantic.py b/semantic.py
+index 10338e5..2a7cb80 100644
+--- a/semantic.py
++++ b/semantic.py
+@@ -72,6 +72,8 @@ BUILTINS: Set[str] = {
+     'surf_line', 'surf_circle', 'surf_tri', 'surf_blit', 'surf_save_bmp', 'surf_free',
+     'sha512', 'pbkdf2_sha256', 'aes_gcm_encrypt', 'aes_gcm_decrypt',
+     'base64url_encode', 'base64url_decode',
++    'db_open', 'db_exec', 'db_query', 'db_close',             # SQLite
++    'digest_b64', 'pfx_info', 'pfx_sign', 'http_request',     # client certificates
+     'json_encode', 'json_decode',
+     'http_get', 'http_post', 'sleep', 'write_bytes', 'read_file', 'args', 'http_serve',
+     'fields_of', 'members_of', 'name_of', 'parse_enum',       # compile-time reflection
+@@ -128,7 +130,8 @@ GATED_BUILTINS = {
+     'append_file': 'write',
+     'write_file_atomic': 'write', 'make_dir': 'write', 'delete_file': 'write',
+     'surf_save_bmp': 'write',
+-    'http_get': 'net', 'http_post': 'net',
++    'http_get': 'net', 'http_post': 'net', 'http_request': 'net',
++    'db_open': 'write', 'pfx_info': 'read', 'pfx_sign': 'read',
+     'http_serve': 'net', 'http_listen': 'net',
+     'exec': 'exec', 'polyglot_exec': 'exec',
+     'env': 'env',
+diff --git a/typecheck.py b/typecheck.py
+index bc64c40..99a3fc1 100644
+--- a/typecheck.py
++++ b/typecheck.py
+@@ -52,14 +52,16 @@ for _t, _names in (
+           'exp log input_num fbuf_get'),
+     (INT, 'len to_int find index_of count sign gcd now_ms monotonic_ms '
+           'monotonic_us random_int byte_len input_int cpu_count surf_get '
+-          'fbuf_len atomic_load atomic_add'),
++          'fbuf_len atomic_load atomic_add db_open db_exec'),
+     (STR, 'to_string upper lower trim replace substr join repeat pad_start '
+           'pad_end json_encode input url_encode url_decode sha256 hmac_sha256 '
+           'sha512 pbkdf2_sha256 random_token base64url_encode typeof '
+-          'schema_of'),
++          'schema_of digest_b64 pfx_sign'),
+     (BOOL, 'has contains starts_with ends_with file_exists is_dir'),
+     (('arr', STR), 'split list_dir args asset_names'),
+     (('arr', INT), 'read_bytes'),
++    (('map', STR, STR), 'pfx_info http_request'),
++    (('arr', ('map', STR, STR)), 'db_query'),
+ ):
+     for _n in _names.split():
+         _RET[_n] = _t
+-- 
+2.43.0
+

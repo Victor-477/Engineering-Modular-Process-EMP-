@@ -5,10 +5,11 @@
 # Rota com gcc (MinGW): .cryo -> bytecode .pyro -> C (AOT) -> gcc -> .exe
 # Rota sem gcc:         .cryo -> bytecode .pyro -> VM Go + bytecode anexado
 #                       (cryoc bundle) -> .exe
-# O emp usa sempre a segunda: o runtime C nao tem pbkdf2_sha256 (senhas).
+# O emp e os plugins usam sempre a segunda: o runtime C nao tem
+# pbkdf2_sha256 (senhas) nem db_* (banco).
 # Nos dois casos o .exe nao precisa de Python, Go nem C para rodar.
 #
-# Precisa do toolchain na branch dev (natives de criptografia 120-125).
+# Precisa do toolchain na branch dev (natives de criptografia 120-125 e de banco 126-133).
 #
 # CRYO_HOME aponta para o checkout do toolchain (pastas Burnout/, Cryo/, Pyro/).
 # Padrao: a pasta acima deste repositorio.
@@ -42,7 +43,9 @@ function Build-Exe([string]$fonte, [string]$nome, [bool]$aot = $true) {
     }
     python $cryoc $fonte --backend pyro --no-banner -o "build/$nome.pyro"
     if ($LASTEXITCODE -ne 0) { throw "compilacao de $nome falhou" }
-    python $cryoc bundle "build/$nome.pyro" -o "build/$nome.exe"
+    # A VM que o --backend pyro acabou de conferir; a pre-compilada em
+    # Pyro\vm pode ser antiga e nao ter as natives novas.
+    python $cryoc bundle "build/$nome.pyro" --vm "$cryo\build\pyrovm.exe" -o "build/$nome.exe"
     if ($LASTEXITCODE -ne 0) { throw "bundle de $nome falhou" }
     Remove-Item -Force "build/$nome.pyro"
 }
@@ -63,7 +66,7 @@ Write-Host "== testes de etapas e roteiros (cryoc test)"
 python $cryoc test tests/test_etapas.cryo --backend pyro
 if ($LASTEXITCODE -ne 0) { throw "testes de etapas falharam" }
 
-foreach ($t in @("pedidos", "estoque", "oee", "mrp", "programacao", "lotes", "custos", "manutencao", "turnos", "relatorios", "coleta", "arquivamento", "integracao", "usuarios")) {
+foreach ($t in @("pedidos", "estoque", "oee", "mrp", "programacao", "lotes", "custos", "manutencao", "turnos", "relatorios", "coleta", "arquivamento", "integracao", "usuarios", "persist")) {
     Write-Host "== testes de $t (cryoc test)"
     python $cryoc test "tests/test_$t.cryo" --backend pyro
     if ($LASTEXITCODE -ne 0) { throw "testes de $t falharam" }
@@ -72,7 +75,7 @@ foreach ($t in @("pedidos", "estoque", "oee", "mrp", "programacao", "lotes", "cu
 Build-Exe src/main.cryo emp $false
 Build-Exe src/landing.cryo landing
 Get-ChildItem "$emp\plugins_src" -Directory | ForEach-Object {
-    Build-Exe "plugins_src/$($_.Name)/$($_.Name).cryo" $_.Name
+    Build-Exe "plugins_src/$($_.Name)/$($_.Name).cryo" $_.Name $false
 }
 
 Write-Host "== teste HTTP da landing page (tests/test_landing_http.py)"

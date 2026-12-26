@@ -173,7 +173,7 @@ pub fn lote_da_op(int op_id, string produto) -> string ={
     }
     string num = "LOT-OP-" + sop;
     _op_lote[sop] = num;
-    db::salvar(_dir, "op_lote", _op_lote);
+    db::gravar(_dir, "op_lote", sop, _op_lote[sop]);
 
     if (!has(_lotes, num)) {
         Lote l = Lote {
@@ -189,7 +189,7 @@ pub fn lote_da_op(int op_id, string produto) -> string ={
             observacao: "Gerado automaticamente para OP-" + sop
         };
         _lotes[num] = json_encode(l);
-        db::salvar(_dir, "lotes", _lotes);
+        db::gravar(_dir, "lotes", num, _lotes[num]);
     }
     return num;
 }
@@ -268,6 +268,7 @@ fn _consumir_insumo(string lote_pai, int op, int etapa, string posto, string com
             observacao: l.observacao
         };
         _lotes[l.numero] = json_encode(atualizado);
+        db::gravar(_dir, "lotes", l.numero, _lotes[l.numero]);
 
         // Registra genealogia
         int id_gen = _prox_gen;
@@ -285,6 +286,7 @@ fn _consumir_insumo(string lote_pai, int op, int etapa, string posto, string com
             ts: now_ms()
         };
         _genealogia[to_string(id_gen)] = json_encode(gen);
+        db::gravar(_dir, "genealogia", to_string(id_gen), _genealogia[to_string(id_gen)]);
 
         ev::publicar("lote.consumido", "lotes",
             "lote_pai=" + url_encode(lote_pai) + "&op=" + to_string(op)
@@ -311,10 +313,9 @@ fn _consumir_insumo(string lote_pai, int op, int etapa, string posto, string com
             ts: now_ms()
         };
         _genealogia[to_string(id_gen)] = json_encode(gen);
+        db::gravar(_dir, "genealogia", to_string(id_gen), _genealogia[to_string(id_gen)]);
     }
 
-    db::salvar(_dir, "lotes", _lotes);
-    db::salvar(_dir, "genealogia", _genealogia);
 }
 
 // ── rastreamento bidirecional (backward & forward) ─────────
@@ -464,7 +465,7 @@ fn _criar_lote(k::Requisicao r) -> k::Resposta ={
             observacao: existente.observacao
         };
         _lotes[num] = json_encode(somado);
-        db::salvar(_dir, "lotes", _lotes);
+        db::gravar(_dir, "lotes", num, _lotes[num]);
         return k::ok(_lotes[num]);
     }
 
@@ -481,7 +482,7 @@ fn _criar_lote(k::Requisicao r) -> k::Resposta ={
         observacao: obs
     };
     _lotes[num] = json_encode(novo);
-    db::salvar(_dir, "lotes", _lotes);
+    db::gravar(_dir, "lotes", num, _lotes[num]);
 
     ev::publicar("lote.criado", "lotes",
         "lote=" + url_encode(num) + "&produto=" + url_encode(prod)
@@ -511,7 +512,7 @@ fn _bloquear_lote(k::Requisicao r) -> k::Resposta ={
         observacao: len(motivo) > 0 ? (l.observacao + " [Bloqueio: " + motivo + "]") : l.observacao
     };
     _lotes[num] = json_encode(atualizado);
-    db::salvar(_dir, "lotes", _lotes);
+    db::gravar(_dir, "lotes", num, _lotes[num]);
 
     ev::publicar("lote.bloqueado", "lotes",
         "lote=" + url_encode(num) + "&status=" + url_encode(st) + "&motivo=" + url_encode(motivo));
@@ -538,7 +539,7 @@ fn _liberar_lote(k::Requisicao r) -> k::Resposta ={
         observacao: l.observacao
     };
     _lotes[num] = json_encode(atualizado);
-    db::salvar(_dir, "lotes", _lotes);
+    db::gravar(_dir, "lotes", num, _lotes[num]);
 
     ev::publicar("lote.liberado", "lotes", "lote=" + url_encode(num));
     return k::ok(_lotes[num]);
@@ -634,6 +635,7 @@ fn ao_evento(k::Evento e) -> bool ={
                     observacao: "Entrada de estoque: " + orig
                 };
                 _lotes[lote_param] = json_encode(novo);
+                db::gravar(_dir, "lotes", lote_param, _lotes[lote_param]);
             } else {
                 Lote existente = _decodificar_lote(_lotes[lote_param]);
                 Lote somado = Lote {
@@ -649,8 +651,8 @@ fn ao_evento(k::Evento e) -> bool ={
                     observacao: existente.observacao
                 };
                 _lotes[lote_param] = json_encode(somado);
+                db::gravar(_dir, "lotes", lote_param, _lotes[lote_param]);
             }
-            db::salvar(_dir, "lotes", _lotes);
         }
         return true;
     }
@@ -709,7 +711,7 @@ fn ao_evento(k::Evento e) -> bool ={
                     observacao: "Produzido pela OP-" + to_string(op_id)
                 };
                 _lotes[lot_pai] = json_encode(atualizado);
-                db::salvar(_dir, "lotes", _lotes);
+                db::gravar(_dir, "lotes", lot_pai, _lotes[lot_pai]);
             }
         }
         return true;
@@ -750,6 +752,7 @@ fn ao_evento(k::Evento e) -> bool ={
                         observacao: l.observacao
                     };
                     _lotes[l.numero] = json_encode(atualizado);
+                    db::gravar(_dir, "lotes", l.numero, _lotes[l.numero]);
 
                     // Registra expedição
                     int id_exp = _prox_exp;
@@ -764,6 +767,7 @@ fn ao_evento(k::Evento e) -> bool ={
                         ts: now_ms()
                     };
                     _expedicoes[to_string(id_exp)] = json_encode(exp);
+                    db::gravar(_dir, "expedicoes", to_string(id_exp), _expedicoes[to_string(id_exp)]);
 
                     restante = restante - tira;
                 }
@@ -782,11 +786,10 @@ fn ao_evento(k::Evento e) -> bool ={
                         ts: now_ms()
                     };
                     _expedicoes[to_string(id_exp)] = json_encode(exp);
+                    db::gravar(_dir, "expedicoes", to_string(id_exp), _expedicoes[to_string(id_exp)]);
                 }
             }
         }
-        db::salvar(_dir, "lotes", _lotes);
-        db::salvar(_dir, "expedicoes", _expedicoes);
         return true;
     }
 

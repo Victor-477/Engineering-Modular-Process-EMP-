@@ -221,7 +221,7 @@ fn ao_evento(k::Evento e) -> bool ={
         };
         _proximo = _proximo + 1;
         _paradas[to_string(p.id)] = json_encode(p);
-        db::salvar(_dir, "paradas", _paradas);
+        db::gravar(_dir, "paradas", to_string(p.id), _paradas[to_string(p.id)]);
         _anunciar("maquina.parada", p);
     }
     return true;
@@ -248,7 +248,7 @@ fn _abrir(k::Requisicao r) -> k::Resposta ={
     };
     _proximo = _proximo + 1;
     _paradas[to_string(p.id)] = json_encode(p);
-    if (!db::salvar(_dir, "paradas", _paradas)) { return k::erro(500, "falha ao gravar a parada"); }
+    if (!db::gravar(_dir, "paradas", to_string(p.id), _paradas[to_string(p.id)])) { return k::erro(500, "falha ao gravar a parada"); }
     _anunciar("maquina.parada", p);
     return k::criado(_paradas[to_string(p.id)]);
 }
@@ -265,7 +265,7 @@ fn _encerrar(k::Requisicao r) -> k::Resposta ={
         aberta_por: p.aberta_por, inicio: p.inicio, fim: now_ms()
     };
     _paradas[id] = json_encode(nova);
-    if (!db::salvar(_dir, "paradas", _paradas)) { return k::erro(500, "falha ao gravar a parada"); }
+    if (!db::gravar(_dir, "paradas", id, _paradas[id])) { return k::erro(500, "falha ao gravar a parada"); }
     _anunciar("maquina.liberada", nova);
     return k::ok(_paradas[id]);
 }
@@ -367,7 +367,7 @@ fn _criar_preventiva(k::Requisicao r) -> k::Resposta ={
     string id_str = to_string(_proximo_plano);
     _proximo_plano = _proximo_plano + 1;
     _planos[id_str] = json_encode(novo);
-    if (!db::salvar(_dir, "planos", _planos)) { return k::erro(500, "falha ao salvar plano preventivo"); }
+    if (!db::gravar(_dir, "planos", id_str, _planos[id_str])) { return k::erro(500, "falha ao salvar plano preventivo"); }
 
     return k::criado(_planos[id_str]);
 }
@@ -394,8 +394,8 @@ fn _executar_preventiva(k::Requisicao r) -> k::Resposta ={
         executado_em: now_ms()
     };
     _historico[to_string(_proximo_hist)] = json_encode(h);
+    db::gravar(_dir, "historico", to_string(_proximo_hist), _historico[to_string(_proximo_hist)]);
     _proximo_hist = _proximo_hist + 1;
-    db::salvar(_dir, "historico", _historico);
 
     PlanoPreventiva resetado = PlanoPreventiva {
         id: pl.id,
@@ -409,7 +409,7 @@ fn _executar_preventiva(k::Requisicao r) -> k::Resposta ={
         total_execucoes: pl.total_execucoes + 1
     };
     _planos[id_str] = json_encode(resetado);
-    db::salvar(_dir, "planos", _planos);
+    db::gravar(_dir, "planos", id_str, _planos[id_str]);
 
     ev::publicar("manutencao.preventiva_executada", "manutencao",
         "posto=" + url_encode(pl.posto)

@@ -227,7 +227,7 @@ fn _salvar_operacao(k::Requisicao r) -> k::Resposta ={
         parametros: lp.itens
     };
     _operacoes[codigo] = json_encode(o);
-    if (!db::salvar(_dir, "operacoes", _operacoes)) {
+    if (!db::gravar(_dir, "operacoes", codigo, _operacoes[codigo])) {
         return k::erro(500, "falha ao gravar operações");
     }
     ev::publicar("operacao.salva", "roteiros", "codigo=" + url_encode(codigo));
@@ -292,7 +292,7 @@ fn _salvar_capacidade(k::Requisicao r) -> k::Resposta ={
     if (tempo <= 0.0) { return k::erro(422, "tempo_min deve ser um número positivo"); }
     string chave = posto + "|" + oper;
     _capacidades[chave] = json_encode(Capacidade { posto: posto, operacao: oper, tempo_min: tempo });
-    if (!db::salvar(_dir, "capacidades", _capacidades)) {
+    if (!db::gravar(_dir, "capacidades", chave, _capacidades[chave])) {
         return k::erro(500, "falha ao gravar capacidades");
     }
     ev::publicar("capacidade.salva", "roteiros", "posto=" + url_encode(posto)

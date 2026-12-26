@@ -10,8 +10,8 @@
 //
 //  Enquanto não existe nenhum usuário (nem ERP_TOKENS) o EMP roda em
 //  modo desenvolvimento. O primeiro usuário tem de ser admin, e a
-//  partir dele o acesso exige login. O arquivo existir já basta para
-//  fechar o acesso: se ele se corromper, o EMP não volta a abrir.
+//  partir dele o acesso exige login. A coleção existir já basta para
+//  fechar o acesso: esvaziá-la não volta a abrir o EMP.
 //
 //  Rotas (tratadas em main.cryo, prefixo /api/sistema):
 //    POST /entrar             usuario=&senha=          (sem autenticação)
@@ -63,14 +63,18 @@ map<string,int> _bloqueado_ate = {};    // login -> ms
 
 pub fn abrir(string dir, int horas_sessao) ={
     _dir = dir;
-    if (!is_dir(dir)) { make_dir(dir); }
-    _configurado = file_exists(db::caminho(dir, "usuarios"));
-    _usuarios = db::carregar(dir, "usuarios");
+    recarregar();
     _validade_ms = clamp(horas_sessao, 1, 720) * 3600000;
     _sessoes = {};
     _expira = {};
     _falhas = {};
     _bloqueado_ate = {};
+}
+
+// Contas do banco, sem mexer nas sessões (também depois de um desfazer).
+pub fn recarregar() ={
+    _configurado = db::existe(_dir, "usuarios");
+    _usuarios = db::carregar(_dir, "usuarios");
 }
 
 pub fn configurado() -> bool ={
@@ -85,17 +89,10 @@ fn _ler(string login) -> Usuario ={
     return json_decode(_usuarios[login]) as Usuario;
 }
 
-fn _gravar(Usuario u) -> bool ={
-    string antes = "";
-    if (has(_usuarios, u.login)) { antes = _usuarios[u.login]; }
+fn _gravar(Usuario u) ={
     _usuarios[u.login] = json_encode(u);
-    if (db::salvar(_dir, "usuarios", _usuarios)) {
-        _configurado = true;
-        return true;
-    }
-    // Disco falhou: a memória volta a ser o que está gravado.
-    if (len(antes) > 0) { _usuarios[u.login] = antes; } else { remove(_usuarios, u.login); }
-    return false;
+    db::gravar(_dir, "usuarios", u.login, _usuarios[u.login]);
+    _configurado = true;
 }
 
 // O que pode sair pela API: nunca o sal nem o hash.
@@ -286,7 +283,7 @@ pub fn trocar_senha(k::Requisicao r, string token) -> k::Resposta ={
     if (len(motivo) > 0) { return k::erro(422, motivo); }
     if (nova == atual) { return k::erro(422, "a senha nova precisa ser diferente da atual"); }
     Usuario trocado = _com_senha(u, nova, false);
-    if (!_gravar(trocado)) { return k::erro(500, "falha ao gravar a senha"); }
+    _gravar(trocado);
     _encerrar_do_usuario(u.login, sha256(token));
     return k::ok(_publico(trocado));
 }
@@ -319,7 +316,7 @@ fn _criar(k::Requisicao r) -> k::Resposta ={
     };
     // O primeiro escolheu a própria senha; os demais trocam ao entrar.
     novo = _com_senha(novo, senha, !primeiro);
-    if (!_gravar(novo)) { return k::erro(500, "falha ao gravar o usuário"); }
+    _gravar(novo);
     return k::criado(_publico(novo));
 }
 
@@ -349,7 +346,7 @@ fn _alterar(k::Requisicao r) -> k::Resposta ={
         if (len(motivo) > 0) { return k::erro(422, motivo); }
         novo = _com_senha(novo, senha, true);
     }
-    if (!_gravar(novo)) { return k::erro(500, "falha ao gravar o usuário"); }
+    _gravar(novo);
     if (len(senha) > 0 || !ativo) { _encerrar_do_usuario(login, ""); }
     if (len(senha) > 0) {
         if (has(_falhas, login)) { remove(_falhas, login); }

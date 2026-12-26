@@ -35,7 +35,7 @@ fn _abrir_nc(string op, string produto, string motivo, string origem) -> string 
         + ",\"motivo\":" + json_encode(motivo)
         + ",\"origem\":" + json_encode(origem)
         + ",\"status\":\"ABERTA\",\"ts\":" + to_string(now_ms()) + "}";
-    db::salvar(_dir, "ncs", _ncs);
+    db::gravar(_dir, "ncs", id, _ncs[id]);
     return _ncs[id];
 }
 
@@ -72,6 +72,28 @@ fn _req(map<string,string> r) -> string ={
     return _resp(404, "{\"erro\":\"rota inexistente no plugin qualidade\"}");
 }
 
+// ── gravação ──────────────────────────────────────────────
+
+fn _carregar() ={
+    _ncs = db::carregar(_dir, "ncs");
+    _proximo = db::maior_id(_ncs) + 1;
+}
+
+// Uma mensagem do núcleo é uma transação: só responde o que está no disco.
+fn _atender(string rota, map<string,string> f) -> string ={
+    string saida = _resp(500, "{\"erro\":\"qualidade: falha ao gravar\"}");
+    try {
+        string s = rota == "/req" ? _req(f) : _evento(f);
+        db::confirmar();
+        saida = s;
+    } catch (string e) {
+        print("qualidade: FALHA em " + rota + ": " + e);
+        db::desfazer();
+        _carregar();
+    }
+    return saida;
+}
+
 // ── servidor do plugin ────────────────────────────────────
 
 string porta = env("QUALIDADE_PORTA");
@@ -80,8 +102,9 @@ string lim = env("QUALIDADE_LIMITE");
 if (form::eh_numero(lim)) { _limite = parse_number(lim) ?? 5.0; }
 if (!is_dir("dados")) { make_dir("dados"); }
 if (!is_dir(_dir)) { make_dir(_dir); }
-_ncs = db::carregar(_dir, "ncs");
-_proximo = db::maior_id(_ncs) + 1;
+db::abrir(_dir + "/qualidade.db");
+_carregar();
+db::confirmar();
 
 if (!http_listen(parse_int(porta) ?? 8091)) {
     print("qualidade: porta " + porta + " indisponível");
@@ -94,9 +117,9 @@ if (!http_listen(parse_int(porta) ?? 8091)) {
         if (req["path"] == "/saude") {
             http_respond(200, "text/plain", "ok");
         } else if (req["path"] == "/req" && m == "POST") {
-            http_respond(200, "text/plain", _req(form::ler(req["body"])));
+            http_respond(200, "text/plain", _atender("/req", form::ler(req["body"])));
         } else if (req["path"] == "/evento" && m == "POST") {
-            http_respond(200, "text/plain", _evento(form::ler(req["body"])));
+            http_respond(200, "text/plain", _atender("/evento", form::ler(req["body"])));
         } else {
             http_respond(404, "text/plain", "");
         }

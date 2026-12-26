@@ -367,7 +367,7 @@ fn _salvar_preco(k::Requisicao r) -> k::Resposta ={
 
     PrecoMaterial pm = PrecoMaterial { produto: prod, preco_unitario: _r2(preco), atualizado_em: now_ms() };
     _precos[prod] = json_encode(pm);
-    if (!db::salvar(_dir, "precos", _precos)) { return k::erro(500, "falha ao salvar preço"); }
+    if (!db::gravar(_dir, "precos", prod, _precos[prod])) { return k::erro(500, "falha ao salvar preço"); }
     return k::ok(_precos[prod]);
 }
 
@@ -399,7 +399,7 @@ fn _salvar_taxa(k::Requisicao r) -> k::Resposta ={
 
     TaxaPosto tp = TaxaPosto { posto: pt, taxa_h: _r2(taxa), atualizado_em: now_ms() };
     _taxas[pt] = json_encode(tp);
-    if (!db::salvar(_dir, "taxas", _taxas)) { return k::erro(500, "falha ao salvar taxa"); }
+    if (!db::gravar(_dir, "taxas", pt, _taxas[pt])) { return k::erro(500, "falha ao salvar taxa"); }
     return k::ok(_taxas[pt]);
 }
 
@@ -425,7 +425,7 @@ fn _fechar_op(k::Requisicao r) -> k::Resposta ={
     };
 
     _fechamentos[to_string(op_id)] = json_encode(fechada);
-    if (!db::salvar(_dir, "fechamentos", _fechamentos)) {
+    if (!db::gravar(_dir, "fechamentos", to_string(op_id), _fechamentos[to_string(op_id)])) {
         return k::erro(500, "falha ao registrar fechamento de custo");
     }
 
@@ -482,7 +482,7 @@ fn ao_evento(k::Evento e) -> bool ={
             // Auto analisa custo e armazena fechamento preliminar
             AnaliseCustoOp a = analisar_op(op_id);
             _fechamentos[to_string(op_id)] = json_encode(a);
-            db::salvar(_dir, "fechamentos", _fechamentos);
+            db::gravar(_dir, "fechamentos", to_string(op_id), _fechamentos[to_string(op_id)]);
         }
     }
     return true;

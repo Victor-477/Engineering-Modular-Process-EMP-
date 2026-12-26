@@ -1,0 +1,13 @@
+// Apoio aos testes: cada caso começa com um banco vazio, em memória.
+
+import "../src/nucleo/persist.cryo" as db;
+
+// Apaga também os JSON que `dir` tiver: seriam importados como dados antigos.
+pub fn limpar(string dir) ={
+    if (is_dir(dir)) {
+        for (string nome in list_dir(dir)) {
+            if (ends_with(nome, ".json")) { delete_file(dir + "/" + nome); }
+        }
+    }
+    db::abrir(":memory:");
+}
