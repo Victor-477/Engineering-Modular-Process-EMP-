@@ -2,6 +2,20 @@
 
 ## Não lançado
 
+### Novo — Nota Fiscal Eletrônica (v0.5.0)
+- **Módulo NF-e** (modelo 55, leiaute 4.00 com IBS/CBS): emite a partir do pedido ou
+  avulsa, assina com o certificado A1, transmite, e guarda o XML autorizado. Cancelamento,
+  carta de correção, inutilização, consulta e DANFE. Tela **Nota fiscal** e perfil `fiscal`.
+- **Impostos por regra cadastrada** (operação, destino, NCM); nada é presumido. O que falta
+  aparece como lista de pendências antes de numerar. Casos não suportados são recusados.
+- **A fábrica não espera a SEFAZ**: a chamada sai em segundo plano. Se a resposta se perder,
+  a nota não muda de número: retransmitir manda o mesmo XML e a duplicidade vira autorização.
+- CNPJ alfanumérico em chave, validação, eventos e código de barras.
+- **Exige as nativas 134-135 do toolchain** (`toolchain/`).
+- `tests/test_nfe.cryo` (7 casos) e `tests/sefaz_falsa.py`, ensaio completo contra uma SEFAZ
+  de mentira com TLS mútuo, conferindo XSD, assinatura e somas por fora do EMP.
+- **Ainda não foi transmitida nenhuma nota a uma SEFAZ de verdade**: comece pela homologação.
+
 ### Novo — banco de dados SQLite (v0.4.0)
 - **Tudo passa a ser gravado em `dados/emp.db`**, no lugar de um `.json` por coleção.
   Os dados existentes são importados na primeira subida; os `.json` ficam como cópia.

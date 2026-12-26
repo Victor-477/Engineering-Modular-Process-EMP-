@@ -1,9 +1,10 @@
-# Alterações da linguagem que o EMP 0.4 precisa
+# Alterações da linguagem que o EMP 0.5 precisa
 
 Nativas novas da Pyro VM: `db_open`, `db_exec`, `db_query`, `db_close` (SQLite),
-`digest_b64`, `pfx_info`, `pfx_sign` (certificado A1) e `http_request` (TLS mútuo).
+`digest_b64`, `pfx_info`, `pfx_sign` (certificado A1), `http_request` (TLS mútuo) e `http_start`/`http_poll` (a mesma
+requisição em segundo plano).
 
-Cada arquivo é um commit para a branch `dev` do repositório de mesmo nome
+Cada arquivo traz dois commits para a branch `dev` do repositório de mesmo nome
 (bases: Burnout b58bc67, Cryo 8027b93, pyro dd1633b):
 
     git -C ..\Burnout am ..\EMP\toolchain\burnout.patch

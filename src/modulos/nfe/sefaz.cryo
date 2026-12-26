@@ -1,0 +1,121 @@
+// ============================================================
+//  sefaz.cryo — assinatura XML e conversa com os web services
+//
+//  Toda chamada sai em segundo plano (http_start): a SEFAZ pode levar
+//  meio minuto e o servidor atende uma requisição por vez; esperar aqui
+//  pararia os terminais da fábrica. nfe.cryo busca a resposta depois.
+//
+//  O certificado A1 e a senha vêm do ambiente (NFE_CERT, NFE_SENHA) e
+//  nunca são gravados no banco nem devolvidos pela API.
+// ============================================================
+
+import "texto.cryo"      as t;
+import "documento.cryo"  as doc;
+import "enderecos.cryo"  as ends;
+
+const string NS = "http://www.portalfiscal.inf.br/nfe";
+const string DSIG = "http://www.w3.org/2000/09/xmldsig#";
+const string C14N = "http://www.w3.org/TR/2001/REC-xml-c14n-20010315";
+
+pub fn certificado() -> map<string,string> ={
+    map<string,string> c = {};
+    string arq = env("NFE_CERT");
+    if (len(arq) == 0) { c["erro"] = "defina NFE_CERT com o caminho do certificado A1 (.pfx) e NFE_SENHA com a senha"; return c; }
+    try {
+        c = pfx_info(arq, env("NFE_SENHA"));
+        remove(c, "cert_b64");
+        c["erro"] = "";
+        // Titular ICP-Brasil: "RAZAO SOCIAL:CNPJ".
+        string[] p = split(c["subject"], ":");
+        c["cnpj"] = len(p) > 1 ? t::documento(p[len(p) - 1]) : "";
+        int fim = parse_int(c["not_after"]) ?? 0;
+        if (fim < now_ms()) { c["erro"] = "certificado vencido"; }
+        if ((parse_int(c["not_before"]) ?? 0) > now_ms()) { c["erro"] = "certificado ainda não é válido"; }
+    } catch (string e) {
+        c["erro"] = "não foi possível abrir o certificado: " + e;
+    }
+    return c;
+}
+
+fn _sem_ns(string inf) -> string ={
+    int i = find(inf, " xmlns=\"" + NS + "\"");
+    return inf[0..i] + inf[i + len(NS) + 9..];
+}
+
+// `inf` é infNFe, infEvento ou infInut na forma canônica, com xmlns.
+// Devolve o elemento (sem o xmlns, que fica no pai) seguido da Signature.
+pub fn assinado(string inf) -> string ={
+    string arq = env("NFE_CERT");
+    string senha = env("NFE_SENHA");
+    int i = find(inf, " Id=\"");
+    string resto = inf[i + 5..];
+    string id = resto[0..find(resto, "\"")];
+    string info = "<CanonicalizationMethod Algorithm=\"" + C14N + "\"></CanonicalizationMethod>"
+        + "<SignatureMethod Algorithm=\"" + DSIG + "rsa-sha1\"></SignatureMethod><Reference URI=\"#" + id + "\"><Transforms>"
+        + "<Transform Algorithm=\"" + DSIG + "enveloped-signature\"></Transform><Transform Algorithm=\"" + C14N + "\"></Transform></Transforms>"
+        + "<DigestMethod Algorithm=\"" + DSIG + "sha1\"></DigestMethod><DigestValue>" + digest_b64("sha1", inf) + "</DigestValue></Reference></SignedInfo>";
+    string assinatura = pfx_sign(arq, senha, "sha1", "<SignedInfo xmlns=\"" + DSIG + "\">" + info);
+    return _sem_ns(inf) + "<Signature xmlns=\"" + DSIG + "\"><SignedInfo>" + info + "<SignatureValue>" + assinatura
+        + "</SignatureValue><KeyInfo><X509Data><X509Certificate>" + pfx_info(arq, senha)["cert_b64"] + "</X509Certificate></X509Data></KeyInfo></Signature>";
+}
+
+pub fn nfe(string inf) -> string ={
+    return "<NFe xmlns=\"" + NS + "\">" + assinado(inf) + "</NFe>";
+}
+
+pub fn evento(string inf) -> string ={
+    return "<evento xmlns=\"" + NS + "\" versao=\"1.00\">" + assinado(inf) + "</evento>";
+}
+
+pub fn inutilizacao(string inf) -> string ={
+    return "<inutNFe xmlns=\"" + NS + "\" versao=\"4.00\">" + assinado(inf) + "</inutNFe>";
+}
+
+// ── mensagens ─────────────────────────────────────────────
+
+fn _msg(string nome, string versao, string corpo) -> string ={
+    return "<" + nome + " xmlns=\"" + NS + "\" versao=\"" + versao + "\">" + corpo + "</" + nome + ">";
+}
+
+pub fn lote_nfe(string id, string nfe) -> string ={
+    return _msg("enviNFe", "4.00", t::tag("idLote", id) + t::tag("indSinc", "1") + nfe);
+}
+
+pub fn lote_evento(string id, string evento) -> string ={
+    return _msg("envEvento", "1.00", t::tag("idLote", id) + evento);
+}
+
+pub fn consulta(string ambiente, string chave) -> string ={
+    return _msg("consSitNFe", "4.00", t::tag("tpAmb", ambiente) + t::tag("xServ", "CONSULTAR") + t::tag("chNFe", chave));
+}
+
+pub fn recibo(string ambiente, string numero) -> string ={
+    return _msg("consReciNFe", "4.00", t::tag("tpAmb", ambiente) + t::tag("nRec", numero));
+}
+
+pub fn situacao(string ambiente, string cuf) -> string ={
+    return _msg("consStatServ", "4.00", t::tag("tpAmb", ambiente) + t::tag("cUF", cuf) + t::tag("xServ", "STATUS"));
+}
+
+map<string,string> _operacao = {
+    "status": "NFeStatusServico4/nfeStatusServicoNF",
+    "autorizar": "NFeAutorizacao4/nfeAutorizacaoLote",
+    "recibo": "NFeRetAutorizacao4/nfeRetAutorizacaoLote",
+    "consultar": "NFeConsultaProtocolo4/nfeConsultaNF",
+    "inutilizar": "NFeInutilizacao4/nfeInutilizacaoNF",
+    "evento": "NFeRecepcaoEvento4/nfeRecepcaoEvento"
+};
+
+// Começa a chamada e devolve o bilhete para http_poll.
+pub fn enviar(string uf, string ambiente, string servico, string mensagem) -> int ={
+    string url = ends::endereco(uf, ambiente, servico);
+    // Só para teste contra uma SEFAZ de mentira.
+    if (len(env("NFE_URL")) > 0) { url = env("NFE_URL") + "/" + servico; }
+    if (len(url) == 0) { throw("sem endereço de " + servico + " para a UF " + uf); }
+    string wsdl = NS + "/wsdl/" + split(_operacao[servico], "/")[0];
+    string corpo = "<?xml version=\"1.0\" encoding=\"utf-8\"?><soap12:Envelope xmlns:xsi=\"http://www.w3.org/2001/XMLSchema-instance\" xmlns:xsd=\"http://www.w3.org/2001/XMLSchema\" xmlns:soap12=\"http://www.w3.org/2003/05/soap-envelope\"><soap12:Body><nfeDadosMsg xmlns=\""
+        + wsdl + "\">" + mensagem + "</nfeDadosMsg></soap12:Body></soap12:Envelope>";
+    map<string,string> cab = {"Content-Type": "application/soap+xml; charset=utf-8; action=\"" + NS + "/wsdl/" + _operacao[servico] + "\""};
+    map<string,string> opc = {"timeout_ms": "40000", "pfx": env("NFE_CERT"), "pfx_password": env("NFE_SENHA"), "ca_pem": env("NFE_CA")};
+    return http_start("POST", url, cab, corpo, opc);
+}

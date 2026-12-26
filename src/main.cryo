@@ -38,7 +38,7 @@ import "nucleo/painel.cryo"    as painel;
 import "nucleo/terminal.cryo"  as terminal;
 import "modulos/catalogo.cryo" as catalogo;
 
-const string VERSAO = "0.4.0";
+const string VERSAO = "0.5.0";
 
 fn cfg(string nome, string padrao) -> string ={
     string v = env(nome);

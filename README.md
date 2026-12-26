@@ -161,6 +161,30 @@ Tudo fica num banco SQLite, `dados\emp.db` (cada plugin tem o seu:
 - **Trilha de auditoria**: `GET /api/sistema/auditoria?n=100&antes=<id>` (só admin).
 - **Disco cheio**: a operação é recusada com erro 500 e nada dela fica pela metade.
 
+### Nota fiscal eletrônica
+
+1. Defina o certificado A1 antes de subir o EMP: `NFE_CERT` (caminho do `.pfx`) e `NFE_SENHA`.
+   A senha não é gravada nem devolvida pela API.
+2. Os servidores da SEFAZ usam certificados da ICP-Brasil. Se o teste de conexão acusar
+   certificado desconhecido, aponte `NFE_CA` para um arquivo `.pem` com a cadeia da AC Raiz
+   (repositório oficial do ITI).
+3. Em **Nota fiscal**, preencha *Emitente*, *Regras fiscais* e *Produtos e clientes*.
+   CFOP, CST e alíquotas são decisão do contador; sem regra, nada é emitido.
+4. Comece em **homologação** (é o padrão) e só passe para produção depois de notas
+   autorizadas lá e conferidas pelo contador.
+
+Situações: `ASSINADA` (gravada, ainda não autorizada), `PROCESSANDO`, `AUTORIZADA`,
+`REJEITADA` (corrija e reemita com o mesmo número), `DENEGADA`, `CANCELADA`, `INUTILIZADA`.
+Sem resposta da SEFAZ, transmita de novo: a nota não muda de número.
+
+**Ainda não cobre**: venda interestadual a não contribuinte pelo regime normal (DIFAL),
+devolução, nota de entrada, complementar, exportação, contingência (SVC), imposto seletivo,
+tributação monofásica e CST de ICMS fora de 00, 10, 20, 40, 41, 50, 60 e dos CSOSN 101, 102,
+103, 300, 400, 500. Esses casos são recusados ou não têm como ser cadastrados.
+
+Para 2027, cadastre as alíquotas de IBS e CBS do ano e revise as regras (PIS e COFINS dão
+lugar à CBS): sem isso o EMP não emite.
+
 ### Variáveis de Ambiente
 
 | Variável | Padrão | Descrição |
@@ -169,6 +193,8 @@ Tudo fica num banco SQLite, `dados\emp.db` (cada plugin tem o seu:
 | `ERP_DADOS` | `dados` | Diretório de dados: banco em `emp.db`, cópias em `backup/` |
 | `ERP_PLUGINS` | `plugins` | Diretório dos manifestos `*.plugin` |
 | `ERP_TOKENS` | vazio | Tokens de integração: `token:usuario:perfil,...` ou `sha256:<hash>:usuario:perfil,...`. Sem tokens **e** sem usuários = **modo dev**, sem autenticação |
+| `NFE_CERT` / `NFE_SENHA` | vazio | Certificado A1 (`.pfx`) e a senha dele |
+| `NFE_CA` | vazio | `.pem` com autoridades certificadoras adicionais (ICP-Brasil) |
 | `ERP_SESSAO_HORAS` | `12` | Validade da sessão sem uso, em horas |
 | `PYRO_HTTP_TIMEOUT_MS` | `10000` | Prazo para uma requisição chegar inteira (use 1000–2000) |
 | `PYRO_HTTP_CLIENT_TIMEOUT_MS` | `15000` | Prazo de cada chamada a um plugin externo |
@@ -176,7 +202,7 @@ Tudo fica num banco SQLite, `dados\emp.db` (cada plugin tem o seu:
 | `QUALIDADE_PORTA` / `QUALIDADE_LIMITE` | `8091` / `5` | Plugin de qualidade |
 | `COMPRAS_PORTA` | `8092` | Plugin de compras |
 
-Perfis disponíveis: `admin`, `pcp`, `comercial`, `operador`, `almoxarife`, `manutencao`, `qualidade`, `consulta`.
+Perfis disponíveis: `admin`, `pcp`, `comercial`, `fiscal`, `operador`, `almoxarife`, `manutencao`, `qualidade`, `consulta`.
 
 ---
 

@@ -1,0 +1,136 @@
+// NF-e: contas, chave de acesso, texto do XML e as recusas do módulo.
+// O caminho com assinatura e SEFAZ está em tests/sefaz_falsa.py.
+
+import "../src/nucleo/contrato.cryo"             as k;
+import "../src/modulos/nfe/texto.cryo"           as t;
+import "../src/modulos/nfe/calculo.cryo"         as calc;
+import "../src/modulos/nfe/danfe.cryo"           as danfe;
+import "../src/modulos/nfe/enderecos.cryo"       as ends;
+import "../src/modulos/cadastros/cadastros.cryo" as cadastros;
+import "../src/modulos/pedidos/pedidos.cryo"     as pedidos;
+import "../src/modulos/nfe/nfe.cryo"             as nfe;
+import "apoio.cryo"                              as apoio;
+
+fn regra(string cst) -> calc::Regra ={
+    return calc::Regra { id: "", operacao: "VENDA", uf: "*", ncm: "*", cfop: "5101", icms_cst: cst, icms_aliq: 180000, icms_reducao: 0,
+        st_mva: 0, st_aliq: 0, sn_credito: 0, ipi_cst: "", ipi_aliq: 0, ipi_enq: "999", pis_cst: "01", pis_aliq: 16500, cofins_cst: "01", cofins_aliq: 76000,
+        ibs_cst: "000", ibs_classe: "000001", ibs_reducao: 0, cbs_reducao: 0 };
+}
+
+fn item(int valor) -> calc::Item ={
+    return calc::Item { produto: "P", descricao: "P", ncm: "84831090", cest: "", origem: "0", ean: "", unidade: "UN", quantidade: 1.0, preco: 1.0,
+                        valor: valor, frete: 0, desconto: 0, outras: 0 };
+}
+
+test fn cnpj_cpf_e_chave() ={
+    assert(t::cnpj_valido("11222333000181"), "CNPJ numérico");
+    assert(!t::cnpj_valido("11222333000182"), "dígito errado");
+    // Exemplo da Receita para o CNPJ alfanumérico.
+    assert(t::cnpj_valido(t::documento("12.ABC.345/01DE-35")), "CNPJ alfanumérico");
+    assert(!t::cnpj_valido("12ABC34501DE36"), "alfanumérico com dígito errado");
+    assert(t::cpf_valido("52998224725"), "CPF");
+    assert(!t::cpf_valido("11111111111"), "CPF repetido");
+    // 2026-12-31 23:30 em São Paulo já é 2027 em UTC: vale o mês local.
+    string c = t::chave("35", 1798770600000, "-03:00", "11222333000181", 1, 42, "12345678");
+    assert(starts_with(c, "3526121122233300018155001000000042112345678"), "partes da chave: " + c);
+    assert(t::chave_valida(c), "dígito da chave");
+    assert(t::chave_valida("35260112ABC34501DE3555001000000042112345678" + t::chave("35", 1767700800000, "-03:00", "12ABC34501DE35", 1, 42, "12345678")[43..44]), "chave com letras");
+}
+
+test fn datas_locais() ={
+    assert(t::data_hora_iso(1798770600000, "-03:00") == "2026-12-31T23:30:00-03:00", t::data_hora_iso(1798770600000, "-03:00"));
+    assert(t::data_iso(1835395200000, "+00:00") == "2028-02-29", t::data_iso(1835395200000, "+00:00"));
+    assert(t::fuso_da_uf("MT") == "-04:00" && t::fuso_da_uf("AC") == "-05:00" && t::fuso_da_uf("SP") == "-03:00", "fusos");
+}
+
+test fn dinheiro_e_texto() ={
+    assert(t::centavos(1.005) == 101, "1,005 arredonda para cima");
+    assert(t::centavos(12.345 * 8.3333) == 10287, "quantidade x preço");
+    assert(t::percentual(10001, 180000) == 1800, "18% de 100,01");
+    assert(t::reais(5) == "0.05" && t::reais(123456) == "1234.56" && t::pct4(16500) == "1.6500", "formatos");
+    assert(t::brl("1234567.89") == "1.234.567,89" && t::brl("999.00") == "999,00", "impressão");
+    assert(t::limpo("  a\n\tb   “c” – ✓ é ", 60) == "a b \"c\" - é", t::limpo("  a\n\tb   “c” – ✓ é ", 60));
+    assert(t::esc("A & B <c>") == "A &amp; B &lt;c&gt;", "escape");
+    assert(t::valor("<a><cStatus>9</cStatus><cStat>100</cStat></a>", "cStat") == "100", "não confunde nomes parecidos");
+}
+
+test fn contas_do_item() ={
+    calc::Aliquotas a = calc::Aliquotas { cbs: 9000, ibs_uf: 1000, ibs_mun: 0 };
+    calc::Imposto x = calc::imposto(item(100000), regra("00"), a, false);
+    assert(x.icms == 18000 && x.bc_pis == 82000, "ICMS 180,00; PIS sem ICMS na base");
+    assert(x.pis == 1353 && x.cofins == 6232, "PIS 13,53; COFINS 62,32");
+    assert(x.bc_ibs == 74415 && x.cbs == 670 && x.ibs_uf == 74, "IBS/CBS sobre 744,15");
+    // Consumidor final: o IPI entra na base do ICMS.
+    calc::Regra comipi = regra("00");
+    comipi.ipi_cst = "50";
+    comipi.ipi_aliq = 100000;
+    assert(calc::imposto(item(100000), comipi, a, true).icms == 19800, "ICMS sobre 1100,00");
+    assert(calc::imposto(item(100000), comipi, a, false).icms == 18000, "ICMS sobre 1000,00");
+    // ST: 1000 x 1,40 x 18% - 180 = 72
+    calc::Regra st = regra("10");
+    st.st_mva = 400000;
+    st.st_aliq = 180000;
+    calc::Imposto y = calc::imposto(item(100000), st, a, false);
+    assert(y.bc_st == 140000 && y.st == 7200, "ST 72,00");
+    calc::Regra red = regra("20");
+    red.icms_reducao = 333300;
+    assert(calc::imposto(item(100000), red, a, false).bc_icms == 66670, "base reduzida");
+}
+
+test fn rateio_e_parcelas_fecham() ={
+    int[] r = calc::ratear(100, [1, 1, 1]);
+    assert(r[0] + r[1] + r[2] == 100, "soma do rateio");
+    int[] z = calc::ratear(1, [1, 1, 1, 1, 1]);
+    int s = 0;
+    for (int v in z) { assert(v >= 0, "parte negativa"); s = s + v; }
+    assert(s == 1, "um centavo não some");
+    int[] p = calc::parcelas(10000, 3);
+    assert(p[0] == 3333 && p[2] == 3334, "sobra na última parcela");
+}
+
+test fn codigo_de_barras_e_enderecos() ={
+    // 105 = início no conjunto C; 44 dígitos = 22 pares + dígito verificador.
+    int[] c = danfe::codigos("35261211222333000181550010000000421123456780");
+    assert(len(c) == 24 && c[0] == 105, "só conjunto C");
+    assert(danfe::codigos("1234AB")[0] == 105 && danfe::codigos("AB12")[0] == 104, "troca de conjunto");
+    for (string uf in ["RO", "AC", "AM", "RR", "PA", "AP", "TO", "MA", "PI", "CE", "RN", "PB", "PE", "AL", "SE", "BA", "MG", "ES", "RJ", "SP", "PR", "SC", "RS", "MS", "MT", "GO", "DF"]) {
+        for (string s in ["status", "autorizar", "recibo", "consultar", "inutilizar", "evento"]) {
+            assert(starts_with(ends::endereco(uf, "1", s), "https://") && starts_with(ends::endereco(uf, "2", s), "https://"), uf + " sem " + s);
+        }
+        assert(ends::endereco(uf, "1", "autorizar") != ends::endereco(uf, "2", "autorizar"), uf + ": produção igual à homologação");
+    }
+}
+
+fn post(k::Modulo m, string rota, string corpo) -> k::Resposta ={
+    return m.rotear(k::Requisicao { metodo: "POST", rota: rota, corpo: corpo, query: "", usuario: "ana", perfil: "admin" });
+}
+
+test fn regra_mais_especifica_e_recusas() ={
+    string d = "build/teste_nfe";
+    apoio::limpar(d);
+    k::Modulo cad = cadastros::descritor();
+    k::Modulo ped = pedidos::descritor();
+    k::Modulo m = nfe::descritor();
+    assert(cad.iniciar(d + "/cadastros") && ped.iniciar(d + "/pedidos") && m.iniciar(d + "/nfe"), "iniciar");
+    post(cad, "/produtos", "codigo=EIXO&descricao=Eixo&unidade=UN&tipo=PA");
+    post(ped, "/clientes", "codigo=C1&nome=Cliente");
+    string ender = "&logradouro=Rua%20A&bairro=Centro&municipio=Campinas&cod_municipio=3509502&uf=SP&cep=13010000";
+    k::Resposta r = post(m, "/config", "nome=Teste&documento=11222333000181&ie=110042490114&crt=3" + ender);
+    assert(r.status == 200, r.corpo);
+    r = post(m, "/destinatarios", "cliente=C1&nome=Cliente&documento=45997418000153&ie=1234567" + ender);
+    assert(r.status == 201, r.corpo);
+    r = post(m, "/produtos", "codigo=EIXO&ncm=84831090&preco=10");
+    assert(r.status == 201, r.corpo);
+    assert(contains(post(m, "/simular", "cliente=C1&itens=EIXO:2").corpo, "sem regra fiscal"), "sem regra não calcula");
+    string base = "operacao=venda&icms_cst=00&pis_cst=01&cofins_cst=01";
+    post(m, "/regras", base + "&uf=*&cfop=5101&icms_aliq=1");
+    assert(contains(post(m, "/simular", "cliente=C1&itens=EIXO:100").corpo, "\"icms\":1000,"), "regra geral");
+    post(m, "/regras", base + "&uf=DENTRO&cfop=5101&icms_aliq=2&ncm=8483");
+    assert(contains(post(m, "/simular", "cliente=C1&itens=EIXO:100").corpo, "\"icms\":2000,"), "dentro do estado vence");
+    post(m, "/regras", base + "&uf=SP&cfop=5101&icms_aliq=3");
+    assert(contains(post(m, "/simular", "cliente=C1&itens=EIXO:100").corpo, "\"icms\":3000,"), "UF exata vence o NCM");
+    assert(post(m, "/regras", base + "&uf=SP&cfop=1101&icms_aliq=3").status == 422, "CFOP de entrada");
+    // Sem certificado nada é assinado nem numerado.
+    r = post(m, "/emitir", "cliente=C1&itens=EIXO:1");
+    assert(r.status == 422 && contains(r.corpo, "NFE_CERT"), r.corpo);
+}

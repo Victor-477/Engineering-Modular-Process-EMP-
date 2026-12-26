@@ -9,7 +9,8 @@
 # pbkdf2_sha256 (senhas) nem db_* (banco).
 # Nos dois casos o .exe nao precisa de Python, Go nem C para rodar.
 #
-# Precisa do toolchain na branch dev (natives de criptografia 120-125 e de banco 126-133).
+# Precisa do toolchain na branch dev (natives de criptografia 120-125 e de banco,
+# certificado e HTTP 126-135).
 #
 # CRYO_HOME aponta para o checkout do toolchain (pastas Burnout/, Cryo/, Pyro/).
 # Padrao: a pasta acima deste repositorio.
@@ -66,7 +67,7 @@ Write-Host "== testes de etapas e roteiros (cryoc test)"
 python $cryoc test tests/test_etapas.cryo --backend pyro
 if ($LASTEXITCODE -ne 0) { throw "testes de etapas falharam" }
 
-foreach ($t in @("pedidos", "estoque", "oee", "mrp", "programacao", "lotes", "custos", "manutencao", "turnos", "relatorios", "coleta", "arquivamento", "integracao", "usuarios", "persist")) {
+foreach ($t in @("pedidos", "estoque", "oee", "mrp", "programacao", "lotes", "custos", "manutencao", "turnos", "relatorios", "coleta", "arquivamento", "integracao", "usuarios", "persist", "nfe")) {
     Write-Host "== testes de $t (cryoc test)"
     python $cryoc test "tests/test_$t.cryo" --backend pyro
     if ($LASTEXITCODE -ne 0) { throw "testes de $t falharam" }

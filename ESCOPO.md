@@ -47,6 +47,7 @@ Requisitos que orientaram a arquitetura:
 | **Relatórios e BI** | interno | Painel analítico executivo, nível de serviço de pedidos (OTIF), ranking de perdas/refugos, desempenho e custo de postos e exportações analíticas em CSV | `relatorios.alerta_gerencial` | `pedido.expedido`, `producao.apontada`, `custos.op_fechada` |
 | **Coleta Automática & IoT** | interno | Contadores de pulsos de CLP, telemetria de sensores (temperatura/pressão), intertravamento de segurança com parada automática e apontamento automático de chão de fábrica | `coleta.pulso_registrado`, `coleta.alerta_critico`, `coleta.estado_alterado`, `maquina.parada` | `maquina.parada`, `maquina.liberada` |
 | **Arquivamento e Histórico** | interno | Expurgar/congelar OPs concluídas antigas em arquivo histórico permanente (`tblFinOrder`, `tblFinStep`) com retenção temporal, reversibilidade total para auditoria e garantia de alta performance operacional | `arquivamento.op_arquivada`, `arquivamento.lote_concluido`, `arquivamento.op_desarquivada` | `op.concluida` |
+| **NF-e** | interno | Emissão da NF-e 4.00 (modelo 55) por pedido ou avulsa, regras fiscais por operação/destino/NCM, assinatura A1, transmissão em segundo plano, cancelamento, carta de correção, inutilização e DANFE | `nfe.autorizada`, `nfe.rejeitada`, `nfe.denegada`, `nfe.cancelada`, `nfe.corrigida` | `*` (só para recolher respostas da SEFAZ) |
 | **Landing & Prompt** | servidor web (:8088) | Showcase interativo das 10 fases e console cognitivo com interpretação de linguagem natural para agentes LLM e operadores | — | — |
 | **Qualidade** | **plugin externo** (processo próprio) | Não conformidades (NC) manuais e automáticas (refugo acima do limite) | — | `producao.apontada` |
 | **Compras** | **plugin externo** (processo próprio) | Fornecedores, pedidos de compra, recebimento com entrada automática no estoque do EMP e reação a faltas | — | `estoque.falta`, `estoque.abaixo_minimo` |
@@ -93,7 +94,7 @@ Todas as 10 fases modulares planejadas inicialmente foram integralmente implemen
 
 ### 2.3 Fora do escopo
 
-Contabilidade fiscal/SPED, folha de pagamento, NF-e, multiempresa e
+Contabilidade fiscal/SPED, folha de pagamento, multiempresa e
 alta disponibilidade (cluster). São possíveis mais tarde como plugins, mas
 dependem de criptografia/TLS (L-04) e de banco de dados (L-02, feito).
 
@@ -247,7 +248,8 @@ Engineering-Modular-Process-EMP-/
 │   │   ├── persist.cryo       coleções no SQLite, transação e importação do JSON antigo
 │   │   ├── form.cryo          leitura segura de form-urlencoded e números
 │   │   ├── plugins.cryo       descoberta de plugins, proxy HTTP, disjuntor
-│   │   └── painel.cryo        painel web gerado em Cryo
+│   │   ├── painel.cryo        painel web gerado em Cryo
+│   │   └── painel_nfe.cryo    a tela Nota fiscal
 │   └── modulos/
 │       ├── catalogo.cryo      ÚNICO arquivo editado para incluir módulo interno
 │       ├── cadastros/cadastros.cryo
@@ -267,7 +269,14 @@ Engineering-Modular-Process-EMP-/
 │       ├── turnos/turnos.cryo       turnos, alocação de operadores e eficiência
 │       ├── relatorios/relatorios.cryo BI analítico, OTIF, ranking de perdas e CSV
 │       ├── coleta/coleta.cryo       sensores IoT, pulsos de CLP e intertravamento
-│       └── arquivamento/arquivamento.cryo fechamento permanente de OPs (tblFin*)
+│       ├── arquivamento/arquivamento.cryo fechamento permanente de OPs (tblFin*)
+│       ├── nfe/nfe.cryo             cadastros fiscais, vida da nota, rotas
+│       ├── nfe/calculo.cryo         impostos e rateios, em centavos (funções puras)
+│       ├── nfe/documento.cryo       XML da nota, dos eventos e da inutilização
+│       ├── nfe/sefaz.cryo           assinatura e web services
+│       ├── nfe/enderecos.cryo       endereços por autorizador e ambiente
+│       ├── nfe/danfe.cryo           DANFE em HTML, a partir do XML
+│       └── nfe/texto.cryo           XML, datas, dinheiro, CNPJ/CPF e chave
 │   └── landing.cryo           servidor web da landing page e prompt do agente (:8088)
 ├── plugins/                   manifestos lidos em tempo de execução
 │   ├── qualidade.plugin
@@ -292,6 +301,8 @@ Engineering-Modular-Process-EMP-/
 │   ├── test_arquivamento.cryo arquivamento histórico, retenção e desarquivamento
 │   ├── test_integracao.cryo   todos os módulos juntos, pelo barramento real
 │   ├── test_usuarios.cryo     login, bloqueio, sessão, senha provisória, último admin
+│   ├── test_nfe.cryo          contas, chave, texto, regras e recusas
+│   ├── sefaz_falsa.py         NF-e ponta a ponta contra SEFAZ de mentira (TLS mútuo, XSD)
 │   ├── test_landing_http.py   testes HTTP da landing page e console de prompt
 │   └── test_realtime_llm.py   testes cognitivos em tempo real do agente com ERP
 ├── tools/                     cargas de demonstração (via HTTP, modo dev), nesta ordem:
@@ -363,7 +374,7 @@ C:\EMP\
 | Plugins | Só via HTTP local; manifesto chave=valor; prefixo obrigatório `/api/` | Plugin roda com os mesmos privilégios do usuário do serviço |
 | Sandbox | `PYRO_POLICY` (capabilities) disponível no runtime | A definir por instalação: `fs.read/fs.write=./dados`, `net=127.0.0.1` |
 
-Perfis previstos: `admin`, `pcp`, `operador`, `almoxarife`, `manutencao`, `qualidade`, `consulta`.
+Perfis previstos: `admin`, `pcp`, `operador`, `almoxarife`, `manutencao`, `qualidade`, `comercial`, `fiscal`, `diretoria`, `consulta`.
 
 ## 8. Build e implantação no Windows
 

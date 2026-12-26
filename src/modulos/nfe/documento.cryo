@@ -1,0 +1,274 @@
+// ============================================================
+//  documento.cryo — o XML da NF-e 4.00 (modelo 55), dos eventos e da
+//  inutilização, no leiaute PL_010 (com IBS/CBS). Só monta: quem valida
+//  os dados é nfe.cryo, quem assina e envia é sefaz.cryo.
+// ============================================================
+
+import "texto.cryo"   as t;
+import "calculo.cryo" as calc;
+
+const string NS = "http://www.portalfiscal.inf.br/nfe";
+
+pub struct Pessoa {
+    string documento;       // CNPJ (14) ou CPF (11)
+    string nome;
+    string fantasia;
+    string ie;
+    string ind_ie;          // 1 contribuinte, 2 isento, 9 não contribuinte
+    string crt;             // só do emitente
+    string logradouro;
+    string numero;
+    string complemento;
+    string bairro;
+    string cod_municipio;
+    string municipio;
+    string uf;
+    string cep;
+    string fone;
+    string email;
+}
+
+pub struct Parcela { string vencimento; int valor; }
+
+pub struct Dados {
+    string ambiente;        // 1 produção, 2 homologação
+    int serie;
+    int numero;
+    string cnf;
+    int emissao;
+    string fuso;
+    string natureza;
+    bool consumidor_final;
+    string presenca;
+    Pessoa emitente;
+    Pessoa destinatario;
+    calc::Item[] itens;
+    calc::Regra[] regras;   // uma por item
+    calc::Aliquotas aliquotas;
+    bool com_ibs;
+    string frete_mod;
+    string transp_doc;
+    string transp_nome;
+    string placa;
+    string placa_uf;
+    int volumes;
+    string especie;
+    number peso_liquido;
+    number peso_bruto;
+    string pagamento;       // tPag
+    Parcela[] parcelas;
+    string pedido;
+    string observacao;
+    string versao;
+}
+
+fn _doc(string d) -> string ={
+    if (len(d) == 11) { return t::tag("CPF", d); }
+    return t::tag("CNPJ", d);
+}
+
+fn _endereco(string nome, Pessoa p) -> string ={
+    return "<" + nome + ">" + t::tag("xLgr", p.logradouro) + t::tag("nro", p.numero) + t::opc("xCpl", p.complemento)
+        + t::tag("xBairro", p.bairro) + t::tag("cMun", p.cod_municipio) + t::tag("xMun", p.municipio)
+        + t::tag("UF", p.uf) + t::tag("CEP", p.cep) + t::tag("cPais", "1058") + t::tag("xPais", "BRASIL")
+        + t::opc("fone", p.fone) + "</" + nome + ">";
+}
+
+fn _icms(calc::Item i, calc::Regra r, calc::Imposto x) -> string ={
+    string o = t::tag("orig", i.origem);
+    string c = r.icms_cst;
+    if (len(c) == 3) {
+        string s = o + t::tag("CSOSN", c);
+        if (c == "101") {
+            return "<ICMSSN101>" + s + t::tag("pCredSN", t::pct4(r.sn_credito)) + t::tag("vCredICMSSN", t::reais(x.credito_sn)) + "</ICMSSN101>";
+        }
+        if (c == "500") { return "<ICMSSN500>" + s + "</ICMSSN500>"; }
+        return "<ICMSSN102>" + s + "</ICMSSN102>";
+    }
+    string s = o + t::tag("CST", c);
+    if (c == "40" || c == "41" || c == "50") { return "<ICMS40>" + s + "</ICMS40>"; }
+    if (c == "60") { return "<ICMS60>" + s + "</ICMS60>"; }
+    s = s + t::tag("modBC", "3");
+    if (c == "20") { s = s + t::tag("pRedBC", t::pct4(r.icms_reducao)); }
+    s = s + t::tag("vBC", t::reais(x.bc_icms)) + t::tag("pICMS", t::pct4(r.icms_aliq)) + t::tag("vICMS", t::reais(x.icms));
+    if (c == "10") {
+        s = s + t::tag("modBCST", "4") + t::tag("pMVAST", t::pct4(r.st_mva)) + t::tag("vBCST", t::reais(x.bc_st))
+            + t::tag("pICMSST", t::pct4(r.st_aliq)) + t::tag("vICMSST", t::reais(x.st));
+    }
+    return "<ICMS" + c + ">" + s + "</ICMS" + c + ">";
+}
+
+fn _ipi(calc::Regra r, calc::Imposto x) -> string ={
+    if (len(r.ipi_cst) == 0) { return ""; }
+    string s = "<IPI>" + t::tag("cEnq", r.ipi_enq);
+    if (contains(" 00 49 50 99 ", " " + r.ipi_cst + " ")) {
+        return s + "<IPITrib>" + t::tag("CST", r.ipi_cst) + t::tag("vBC", t::reais(x.bc_ipi)) + t::tag("pIPI", t::pct4(r.ipi_aliq))
+            + t::tag("vIPI", t::reais(x.ipi)) + "</IPITrib></IPI>";
+    }
+    return s + "<IPINT>" + t::tag("CST", r.ipi_cst) + "</IPINT></IPI>";
+}
+
+fn _contribuicao(string nome, string cst, int bc, int aliq, int v) -> string ={
+    string s = t::tag("CST", cst);
+    string g = "Outr";
+    if (cst == "01" || cst == "02") {
+        g = "Aliq";
+        s = s + t::tag("vBC", t::reais(bc)) + t::tag("p" + nome, t::pct4(aliq)) + t::tag("v" + nome, t::reais(v));
+    } else if (contains(" 04 05 06 07 08 09 ", " " + cst + " ")) {
+        g = "NT";
+    } else {
+        s = s + t::tag("vBC", "0.00") + t::tag("p" + nome, "0.0000") + t::tag("v" + nome, "0.00");
+    }
+    return "<" + nome + "><" + nome + g + ">" + s + "</" + nome + g + "></" + nome + ">";
+}
+
+fn _reducao(int red, int efetiva) -> string ={
+    if (red == 0) { return ""; }
+    return "<gRed>" + t::tag("pRedAliq", t::pct4(red)) + t::tag("pAliqEfet", t::pct4(efetiva)) + "</gRed>";
+}
+
+fn _ibscbs(calc::Regra r, calc::Aliquotas a, calc::Imposto x) -> string ={
+    string s = "<IBSCBS>" + t::tag("CST", r.ibs_cst) + t::tag("cClassTrib", r.ibs_classe);
+    if (calc::ibs_tributado(r.ibs_cst)) {
+        s = s + "<gIBSCBS>" + t::tag("vBC", t::reais(x.bc_ibs))
+            + "<gIBSUF>" + t::tag("pIBSUF", t::pct4(a.ibs_uf)) + _reducao(r.ibs_reducao, x.aliq_uf) + t::tag("vIBSUF", t::reais(x.ibs_uf)) + "</gIBSUF>"
+            + "<gIBSMun>" + t::tag("pIBSMun", t::pct4(a.ibs_mun)) + _reducao(r.ibs_reducao, x.aliq_mun) + t::tag("vIBSMun", t::reais(x.ibs_mun)) + "</gIBSMun>"
+            + t::tag("vIBS", t::reais(x.ibs_uf + x.ibs_mun))
+            + "<gCBS>" + t::tag("pCBS", t::pct4(a.cbs)) + _reducao(r.cbs_reducao, x.aliq_cbs) + t::tag("vCBS", t::reais(x.cbs)) + "</gCBS></gIBSCBS>";
+    }
+    return s + "</IBSCBS>";
+}
+
+fn _se(string nome, int v) -> string ={
+    if (v == 0) { return ""; }
+    return t::tag(nome, t::reais(v));
+}
+
+fn _item(Dados d, int n, calc::Imposto x) -> string ={
+    calc::Item i = d.itens[n];
+    calc::Regra r = d.regras[n];
+    string ean = len(i.ean) > 0 ? i.ean : "SEM GTIN";
+    string qtd = t::dec4(i.quantidade);
+    string preco = t::dec4(i.preco);
+    string s = "<det nItem=\"" + to_string(n + 1) + "\"><prod>"
+        + t::tag("cProd", i.produto) + t::tag("cEAN", ean) + t::tag("xProd", i.descricao) + t::tag("NCM", i.ncm) + t::opc("CEST", i.cest)
+        + t::tag("CFOP", r.cfop) + t::tag("uCom", i.unidade) + t::tag("qCom", qtd) + t::tag("vUnCom", preco) + t::tag("vProd", t::reais(i.valor))
+        + t::tag("cEANTrib", ean) + t::tag("uTrib", i.unidade) + t::tag("qTrib", qtd) + t::tag("vUnTrib", preco)
+        + _se("vFrete", i.frete) + _se("vDesc", i.desconto) + _se("vOutro", i.outras) + t::tag("indTot", "1") + t::opc("xPed", d.pedido)
+        + "</prod><imposto><ICMS>" + _icms(i, r, x) + "</ICMS>" + _ipi(r, x)
+        + _contribuicao("PIS", r.pis_cst, x.bc_pis, r.pis_aliq, x.pis)
+        + _contribuicao("COFINS", r.cofins_cst, x.bc_pis, r.cofins_aliq, x.cofins);
+    if (d.com_ibs) { s = s + _ibscbs(r, d.aliquotas, x); }
+    return s + "</imposto></det>";
+}
+
+fn _total(Dados d, calc::Totais z, int ano) -> string ={
+    string s = "<total><ICMSTot>" + t::tag("vBC", t::reais(z.bc_icms)) + t::tag("vICMS", t::reais(z.icms)) + t::tag("vICMSDeson", "0.00")
+        + t::tag("vFCP", "0.00") + t::tag("vBCST", t::reais(z.bc_st)) + t::tag("vST", t::reais(z.st)) + t::tag("vFCPST", "0.00") + t::tag("vFCPSTRet", "0.00")
+        + t::tag("vProd", t::reais(z.produtos)) + t::tag("vFrete", t::reais(z.frete)) + t::tag("vSeg", "0.00") + t::tag("vDesc", t::reais(z.desconto))
+        + t::tag("vII", "0.00") + t::tag("vIPI", t::reais(z.ipi)) + t::tag("vIPIDevol", "0.00") + t::tag("vPIS", t::reais(z.pis))
+        + t::tag("vCOFINS", t::reais(z.cofins)) + t::tag("vOutro", t::reais(z.outras)) + t::tag("vNF", t::reais(z.nota)) + "</ICMSTot>";
+    if (d.com_ibs) {
+        int ibs = z.ibs_uf + z.ibs_mun;
+        string nada = t::tag("vDif", "0.00") + t::tag("vDevTrib", "0.00");
+        string cred = t::tag("vCredPres", "0.00") + t::tag("vCredPresCondSus", "0.00");
+        s = s + "<IBSCBSTot>" + t::tag("vBCIBSCBS", t::reais(z.bc_ibs))
+            + "<gIBS><gIBSUF>" + nada + t::tag("vIBSUF", t::reais(z.ibs_uf)) + "</gIBSUF><gIBSMun>" + nada + t::tag("vIBSMun", t::reais(z.ibs_mun)) + "</gIBSMun>"
+            + t::tag("vIBS", t::reais(ibs)) + cred + "</gIBS><gCBS>" + nada + t::tag("vCBS", t::reais(z.cbs)) + cred + "</gCBS></IBSCBSTot>";
+        // Até 2026 IBS e CBS são informados, mas não se somam ao que se paga.
+        if (ano >= 2027) { s = s + t::tag("vNFTot", t::reais(z.nota + ibs + z.cbs)); }
+    }
+    return s + "</total>";
+}
+
+fn _transporte(Dados d) -> string ={
+    string s = "<transp>" + t::tag("modFrete", d.frete_mod);
+    if (len(d.transp_doc) > 0 || len(d.transp_nome) > 0) {
+        s = s + "<transporta>";
+        if (len(d.transp_doc) > 0) { s = s + _doc(d.transp_doc); }
+        s = s + t::opc("xNome", d.transp_nome) + "</transporta>";
+    }
+    if (len(d.placa) > 0) { s = s + "<veicTransp>" + t::tag("placa", d.placa) + t::opc("UF", d.placa_uf) + "</veicTransp>"; }
+    if (d.volumes > 0) {
+        s = s + "<vol>" + t::tag("qVol", to_string(d.volumes)) + t::opc("esp", d.especie);
+        if (d.peso_liquido > 0.0) { s = s + t::tag("pesoL", t::dec3(d.peso_liquido)); }
+        if (d.peso_bruto > 0.0) { s = s + t::tag("pesoB", t::dec3(d.peso_bruto)); }
+        s = s + "</vol>";
+    }
+    return s + "</transp>";
+}
+
+fn _pagamento(Dados d, int total) -> string ={
+    string cobr = "";
+    if (len(d.parcelas) > 0) {
+        cobr = "<cobr><fat>" + t::tag("nFat", to_string(d.numero)) + t::tag("vOrig", t::reais(total)) + t::tag("vDesc", "0.00") + t::tag("vLiq", t::reais(total)) + "</fat>";
+        for (int n in 0..len(d.parcelas)) {
+            Parcela p = d.parcelas[n];
+            cobr = cobr + "<dup>" + t::tag("nDup", pad_start(to_string(n + 1), 3, "0")) + t::tag("dVenc", p.vencimento) + t::tag("vDup", t::reais(p.valor)) + "</dup>";
+        }
+        cobr = cobr + "</cobr>";
+    }
+    string s = cobr + "<pag><detPag>";
+    if (d.pagamento != "90") { s = s + t::tag("indPag", len(d.parcelas) > 0 ? "1" : "0"); }
+    s = s + t::tag("tPag", d.pagamento) + t::tag("vPag", d.pagamento == "90" ? "0.00" : t::reais(total));
+    if (contains(" 03 04 17 ", " " + d.pagamento + " ")) { s = s + "<card>" + t::tag("tpIntegra", "2") + "</card>"; }
+    return s + "</detPag></pag>";
+}
+
+pub fn impostos(Dados d) -> calc::Imposto[] ={
+    calc::Imposto[] lista = [];
+    for (int n in 0..len(d.itens)) {
+        lista = concat(lista, [calc::imposto(d.itens[n], d.regras[n], d.aliquotas, d.consumidor_final)]);
+    }
+    return lista;
+}
+
+// O elemento infNFe, já com o xmlns que a canonização poria nele.
+pub fn infnfe(Dados d, string chave) -> string ={
+    calc::Imposto[] imp = impostos(d);
+    calc::Totais z = calc::totais(d.itens, imp);
+    Pessoa e = d.emitente;
+    Pessoa c = d.destinatario;
+    string quando = t::data_hora_iso(d.emissao, d.fuso);
+    string s = "<infNFe xmlns=\"" + NS + "\" Id=\"NFe" + chave + "\" versao=\"4.00\"><ide>"
+        + t::tag("cUF", chave[0..2]) + t::tag("cNF", d.cnf) + t::tag("natOp", d.natureza) + t::tag("mod", "55") + t::tag("serie", to_string(d.serie))
+        + t::tag("nNF", to_string(d.numero)) + t::tag("dhEmi", quando) + t::tag("tpNF", "1") + t::tag("idDest", e.uf == c.uf ? "1" : "2")
+        + t::tag("cMunFG", e.cod_municipio) + t::tag("tpImp", "1") + t::tag("tpEmis", "1") + t::tag("cDV", chave[43..]) + t::tag("tpAmb", d.ambiente)
+        + t::tag("finNFe", "1") + t::tag("indFinal", d.consumidor_final ? "1" : "0") + t::tag("indPres", d.presenca);
+    if (contains("2349", d.presenca)) { s = s + t::tag("indIntermed", "0"); }
+    s = s + t::tag("procEmi", "0") + t::tag("verProc", d.versao) + "</ide><emit>" + _doc(e.documento) + t::tag("xNome", e.nome)
+        + t::opc("xFant", e.fantasia) + _endereco("enderEmit", e) + t::tag("IE", e.ie) + t::tag("CRT", e.crt) + "</emit><dest>"
+        + _doc(c.documento) + t::tag("xNome", d.ambiente == "2" ? "NF-E EMITIDA EM AMBIENTE DE HOMOLOGACAO - SEM VALOR FISCAL" : c.nome)
+        + _endereco("enderDest", c) + t::tag("indIEDest", c.ind_ie);
+    if (c.ind_ie != "2") { s = s + t::opc("IE", c.ie); }
+    string[] partes = [s + t::opc("email", c.email) + "</dest>"];
+    for (int n in 0..len(d.itens)) { partes = concat(partes, [_item(d, n, imp[n])]); }
+    partes = concat(partes, [_total(d, z, t::data(d.emissao, d.fuso).ano), _transporte(d), _pagamento(d, z.nota)]);
+    if (len(d.observacao) > 0) { partes = concat(partes, ["<infAdic>" + t::tag("infCpl", d.observacao) + "</infAdic>"]); }
+    return join(partes, "") + "</infNFe>";
+}
+
+// ── eventos ───────────────────────────────────────────────
+
+const string COND_USO = "A Carta de Correcao e disciplinada pelo paragrafo 1o-A do art. 7o do Convenio S/N, de 15 de dezembro de 1970 e pode ser utilizada para regularizacao de erro ocorrido na emissao de documento fiscal, desde que o erro nao esteja relacionado com: I - as variaveis que determinam o valor do imposto tais como: base de calculo, aliquota, diferenca de preco, quantidade, valor da operacao ou da prestacao; II - a correcao de dados cadastrais que implique mudanca do remetente ou do destinatario; III - a data de emissao ou de saida.";
+
+fn _evento(string ambiente, string chave, string tipo, int seq, string quando, string detalhe) -> string ={
+    return "<infEvento xmlns=\"" + NS + "\" Id=\"ID" + tipo + chave + t::dois(seq) + "\">" + t::tag("cOrgao", chave[0..2]) + t::tag("tpAmb", ambiente)
+        + t::tag("CNPJ", chave[6..20]) + t::tag("chNFe", chave) + t::tag("dhEvento", quando) + t::tag("tpEvento", tipo) + t::tag("nSeqEvento", to_string(seq))
+        + t::tag("verEvento", "1.00") + "<detEvento versao=\"1.00\">" + detalhe + "</detEvento></infEvento>";
+}
+
+pub fn cancelamento(string ambiente, string chave, string quando, string protocolo, string motivo) -> string ={
+    return _evento(ambiente, chave, "110111", 1, quando, t::tag("descEvento", "Cancelamento") + t::tag("nProt", protocolo) + t::tag("xJust", motivo));
+}
+
+pub fn correcao(string ambiente, string chave, int seq, string quando, string texto) -> string ={
+    return _evento(ambiente, chave, "110110", seq, quando, t::tag("descEvento", "Carta de Correcao") + t::tag("xCorrecao", texto) + t::tag("xCondUso", COND_USO));
+}
+
+pub fn inutilizacao(string ambiente, string cuf, int ano, string cnpj, int serie, int de, int ate, string motivo) -> string ={
+    string aa = t::dois(ano % 100);
+    return "<infInut xmlns=\"" + NS + "\" Id=\"ID" + cuf + aa + cnpj + "55" + pad_start(to_string(serie), 3, "0") + pad_start(to_string(de), 9, "0") + pad_start(to_string(ate), 9, "0") + "\">"
+        + t::tag("tpAmb", ambiente) + t::tag("xServ", "INUTILIZAR") + t::tag("cUF", cuf) + t::tag("ano", aa) + t::tag("CNPJ", cnpj) + t::tag("mod", "55")
+        + t::tag("serie", to_string(serie)) + t::tag("nNFIni", to_string(de)) + t::tag("nNFFin", to_string(ate)) + t::tag("xJust", motivo) + "</infInut>";
+}

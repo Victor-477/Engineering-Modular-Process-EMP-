@@ -1,0 +1,161 @@
+// ============================================================
+//  danfe.cryo — DANFE (retrato A4) em HTML, montado a partir do XML
+//
+//  Sai do XML guardado, não do cadastro: o papel mostra o que a SEFAZ
+//  autorizou, mesmo que cliente ou produto mudem depois. Imprimir pelo
+//  navegador (ou salvar em PDF).
+// ============================================================
+
+import "texto.cryo" as t;
+
+// Larguras de barra/espaço do Code 128, valores 0 a 106.
+const string C128 = "212222222122222221121223121322131222122213122312132212221213221312231212112232122132122231113222123122123221223211221132221231213212223112312131311222321122321221312212322112322211212123212321232121111323131123131321112313132113132311211313231113231311112133112331132131113123113321133121313121211331231131213113213311213131311123311321331121312113312311332111314111221411431111111224111422121124121421141122141221112214112412122114122411142112142211241211221114413111241112134111111242121142121241114212124112124211411212421112421211212141214121412121111143111341131141114113114311411113411311113141114131311141411131211412211214211232";
+
+fn _barra(int v) -> string ={
+    return C128[v * 6..v * 6 + 6];
+}
+
+// A chave em Code 128: pares de dígitos no conjunto C; letras do CNPJ
+// alfanumérico no conjunto B.
+pub fn codigos(string s) -> int[] ={
+    int[] v = [];
+    string conj = "";
+    int i = 0;
+    while (i < len(s)) {
+        bool par = i + 1 < len(s) && t::so_digitos(s[i..i + 2]);
+        // Vale trocar para C só com quatro dígitos ou mais pela frente.
+        if (par && (conj == "C" || i + 4 > len(s) || t::so_digitos(s[i..i + 4]))) {
+            if (conj != "C") { v = concat(v, [conj == "" ? 105 : 99]); conj = "C"; }
+            v = concat(v, [parse_int(s[i..i + 2]) ?? 0]);
+            i = i + 2;
+        } else {
+            if (conj != "B") { v = concat(v, [conj == "" ? 104 : 100]); conj = "B"; }
+            v = concat(v, [find("0123456789:;<=>?@ABCDEFGHIJKLMNOPQRSTUVWXYZ", s[i..i + 1]) + 16]);
+            i = i + 1;
+        }
+    }
+    int soma = v[0];
+    for (int n in 1..len(v)) { soma = soma + v[n] * n; }
+    return concat(v, [soma % 103]);
+}
+
+fn _barras(string s) -> string ={
+    int x = 10;
+    string[] r = [];
+    string larguras = "";
+    for (int v in codigos(s)) { larguras = larguras + _barra(v); }
+    larguras = larguras + "2331112";
+    for (int i in 0..len(larguras)) {
+        int w = parse_int(larguras[i..i + 1]) ?? 1;
+        if (i % 2 == 0) { r = concat(r, ["<rect x='" + to_string(x) + "' width='" + to_string(w) + "' height='40'/>"]); }
+        x = x + w;
+    }
+    return "<svg class='bar' viewBox='0 0 " + to_string(x + 10) + " 40' preserveAspectRatio='none' shape-rendering='crispEdges'>" + join(r, "") + "</svg>";
+}
+
+fn _c(string rotulo, string valor) -> string ={
+    return "<div><i>" + rotulo + "</i><b>" + t::esc(valor) + "</b></div>";
+}
+
+fn _n(string rotulo, string valor) -> string ={
+    return "<div class='n'><i>" + rotulo + "</i><b>" + t::brl(valor) + "</b></div>";
+}
+
+fn _grupos(string s) -> string ={
+    string[] g = [];
+    int i = 0;
+    while (i < len(s)) { g = concat(g, [s[i..min(i + 4, len(s))]]); i = i + 4; }
+    return join(g, " ");
+}
+
+pub fn doc_formatado(string d) -> string ={
+    if (len(d) == 14) { return d[0..2] + "." + d[2..5] + "." + d[5..8] + "/" + d[8..12] + "-" + d[12..]; }
+    if (len(d) == 11) { return d[0..3] + "." + d[3..6] + "." + d[6..9] + "-" + d[9..]; }
+    return d;
+}
+
+fn _doc(string bloco) -> string ={
+    string c = t::valor(bloco, "CNPJ");
+    if (len(c) == 0) { c = t::valor(bloco, "CPF"); }
+    return doc_formatado(c);
+}
+
+fn _data(string iso) -> string ={
+    if (len(iso) < 10) { return iso; }
+    return iso[8..10] + "/" + iso[5..7] + "/" + iso[0..4];
+}
+
+fn _hora(string iso) -> string ={
+    if (len(iso) < 19) { return ""; }
+    return iso[11..19];
+}
+
+fn _um_ou(string a, string b) -> string ={
+    if (len(a) > 0) { return a; }
+    return b;
+}
+
+fn _itens(string xml) -> string ={
+    string[] l = [];
+    for (string pedaco in t::pedacos(xml, "<det nItem=")) {
+        string p = t::elemento(pedaco, "prod");
+        string icms = t::elemento(pedaco, "ICMS");
+        string ipi = t::elemento(pedaco, "IPI");
+        l = concat(l, ["<tr><td>" + t::esc(t::valor(p, "cProd")) + "<td class='e'>" + t::esc(t::valor(p, "xProd")) + "<td>" + t::valor(p, "NCM")
+            + "<td>" + t::valor(icms, "orig") + _um_ou(t::valor(icms, "CST"), t::valor(icms, "CSOSN")) + "<td>" + t::valor(p, "CFOP") + "<td>" + t::esc(t::valor(p, "uCom"))
+            + "<td>" + t::brl(t::valor(p, "qCom")) + "<td>" + t::brl(t::valor(p, "vUnCom")) + "<td>" + t::brl(t::valor(p, "vProd"))
+            + "<td>" + t::brl(_um_ou(t::valor(icms, "vBC"), "0.00")) + "<td>" + t::brl(_um_ou(t::valor(icms, "vICMS"), "0.00")) + "<td>" + t::brl(_um_ou(t::valor(ipi, "vIPI"), "0.00"))
+            + "<td>" + t::brl(_um_ou(t::valor(icms, "pICMS"), "0.0000")) + "<td>" + t::brl(_um_ou(t::valor(ipi, "pIPI"), "0.0000"))]);
+    }
+    return join(l, "");
+}
+
+const string ESTILO = "@page{size:A4;margin:7mm}*{box-sizing:border-box}body{font:8pt/1.25 Arial,sans-serif;color:#000;background:#fff;max-width:196mm;margin:0 auto;padding:4px}.l{display:flex;border:1px solid #000;border-width:0 1px 1px 0}.l>div{flex:1;border:1px solid #000;border-width:1px 0 0 1px;padding:2px 4px;min-width:0;overflow-wrap:anywhere}i{display:block;font-style:normal;font-size:5.5pt;text-transform:uppercase}b{font-size:8pt}.n{text-align:right}.n i{text-align:left}h2{font-size:6.5pt;margin:7px 0 1px;text-transform:uppercase}h1{font-size:12pt;margin:0}.c{text-align:center}.bar{width:100%;height:12mm;display:block}table{width:100%;border-collapse:collapse;font-size:6.5pt}td,th{border:1px solid #000;padding:1px 3px;text-align:right}td:nth-child(-n+6),th{text-align:center}td.e{text-align:left}thead{display:table-header-group}tr{break-inside:avoid}.aviso{border:2px solid #000;font-size:12pt;font-weight:bold;text-align:center;padding:4px;margin:6px 0}.x2{flex:2!important}.x3{flex:3!important}@media print{.imp{display:none}}";
+
+// `situacao`: AUTORIZADA, CANCELADA ou outra (sem valor).
+pub fn html(string xml, string situacao) -> string ={
+    string ide = t::elemento(xml, "ide");
+    string emit = t::elemento(xml, "emit");
+    string dest = t::elemento(xml, "dest");
+    string tot = t::elemento(xml, "ICMSTot");
+    string ibs = t::elemento(xml, "IBSCBSTot");
+    string tr = t::elemento(xml, "transp");
+    string prot = t::elemento(xml, "infProt");
+    int i = find(xml, " Id=\"NFe");
+    string chave = xml[i + 8..i + 52];
+    string aviso = "";
+    if (t::valor(ide, "tpAmb") == "2") { aviso = "SEM VALOR FISCAL — EMITIDA EM HOMOLOGAÇÃO"; }
+    if (situacao == "CANCELADA") { aviso = "NF-e CANCELADA"; }
+    if (situacao != "CANCELADA" && situacao != "AUTORIZADA") { aviso = "SEM VALOR FISCAL — NÃO AUTORIZADA"; }
+    if (len(aviso) > 0) { aviso = "<div class='aviso'>" + aviso + "</div>"; }
+    string numero = t::valor(ide, "nNF");
+    string serie = t::valor(ide, "serie");
+    map<string,string> frete = {"0": "0 - Remetente (CIF)", "1": "1 - Destinatário (FOB)", "2": "2 - Terceiros", "3": "3 - Próprio remetente", "4": "4 - Próprio destinatário", "9": "9 - Sem transporte"};
+    string transp = t::elemento(tr, "transporta");
+    string vol = t::elemento(tr, "vol");
+    string dups = "";
+    for (string d in t::pedacos(t::elemento(xml, "cobr"), "<dup>")) {
+        dups = dups + "<div><i>" + t::valor("<x>" + d, "nDup") + " — " + _data(t::valor(d, "dVenc")) + "</i><b>" + t::brl(t::valor(d, "vDup")) + "</b></div>";
+    }
+    if (len(dups) > 0) { dups = "<h2>Fatura / duplicatas</h2><div class='l'>" + dups + "</div>"; }
+    string reforma = "";
+    if (len(ibs) > 0) {
+        reforma = "<h2>IBS e CBS (reforma tributária)</h2><div class='l'>" + _n("Base IBS/CBS", t::valor(ibs, "vBCIBSCBS")) + _n("IBS estadual", t::valor(ibs, "vIBSUF"))
+            + _n("IBS municipal", t::valor(ibs, "vIBSMun")) + _n("IBS", t::valor(ibs, "vIBS")) + _n("CBS", t::valor(ibs, "vCBS")) + "</div>";
+    }
+    return "<!doctype html><html lang='pt-BR'><meta charset='utf-8'><title>DANFE " + numero + "</title><style>" + ESTILO + "</style><body>" + aviso
+        + "<div class='l'><div class='x3'>Recebemos de " + t::esc(t::valor(emit, "xNome")) + " os produtos da nota fiscal indicada ao lado.<br><br>Data ____/____/______ &nbsp; Assinatura ______________________________</div><div class='c'><b>NF-e</b><br>Nº " + numero + "<br>Série " + serie + "</div></div><br>"
+        + "<div class='l'><div class='x3'><h1>" + t::esc(t::valor(emit, "xNome")) + "</h1>" + t::esc(t::valor(emit, "xLgr") + ", " + t::valor(emit, "nro") + " " + t::valor(emit, "xCpl")) + "<br>"
+        + t::esc(t::valor(emit, "xBairro") + " - " + t::valor(emit, "xMun") + "/" + t::valor(emit, "UF")) + "<br>CEP " + t::valor(emit, "CEP") + " &nbsp; " + t::valor(emit, "fone") + "</div>"
+        + "<div class='c'><h1>DANFE</h1>Documento Auxiliar da Nota Fiscal Eletrônica<br><b>1 - SAÍDA</b><br><b>Nº " + numero + "<br>SÉRIE " + serie + "</b></div>"
+        + "<div class='x3 c'>" + _barras(chave) + "<i>Chave de acesso</i><b>" + _grupos(chave) + "</b><br>Consulte em www.nfe.fazenda.gov.br/portal ou no site da SEFAZ autorizadora</div></div>"
+        + "<div class='l'>" + _c("Natureza da operação", t::valor(ide, "natOp")) + _c("Protocolo de autorização", t::valor(prot, "nProt") + " — " + _data(t::valor(prot, "dhRecbto")) + " " + _hora(t::valor(prot, "dhRecbto"))) + "</div>"
+        + "<div class='l'>" + _c("Inscrição estadual", t::valor(emit, "IE")) + _c("CNPJ", _doc(emit)) + "</div>"
+        + "<h2>Destinatário</h2><div class='l'><div class='x3'><i>Nome / razão social</i><b>" + t::esc(t::valor(dest, "xNome")) + "</b></div>" + _c("CNPJ / CPF", _doc(dest)) + _c("Emissão", _data(t::valor(ide, "dhEmi"))) + "</div>"
+        + "<div class='l'><div class='x3'><i>Endereço</i><b>" + t::esc(t::valor(dest, "xLgr") + ", " + t::valor(dest, "nro") + " " + t::valor(dest, "xCpl") + " - " + t::valor(dest, "xBairro")) + "</b></div>" + _c("CEP", t::valor(dest, "CEP")) + _c("Município", t::valor(dest, "xMun") + "/" + t::valor(dest, "UF")) + _c("Inscrição estadual", t::valor(dest, "IE")) + _c("Fone", t::valor(dest, "fone")) + "</div>"
+        + dups + "<h2>Cálculo do imposto</h2><div class='l'>" + _n("Base do ICMS", t::valor(tot, "vBC")) + _n("ICMS", t::valor(tot, "vICMS")) + _n("Base do ICMS ST", t::valor(tot, "vBCST")) + _n("ICMS ST", t::valor(tot, "vST")) + _n("PIS", t::valor(tot, "vPIS")) + _n("Produtos", t::valor(tot, "vProd")) + "</div>"
+        + "<div class='l'>" + _n("Frete", t::valor(tot, "vFrete")) + _n("Desconto", t::valor(tot, "vDesc")) + _n("Outras despesas", t::valor(tot, "vOutro")) + _n("IPI", t::valor(tot, "vIPI")) + _n("COFINS", t::valor(tot, "vCOFINS")) + _n("Total da nota", t::valor(tot, "vNF")) + "</div>"
+        + reforma + "<h2>Transporte</h2><div class='l'><div class='x2'><i>Transportador</i><b>" + t::esc(t::valor(transp, "xNome")) + " " + _doc(transp) + "</b></div>" + _c("Frete por conta", frete[t::valor(tr, "modFrete")]) + _c("Placa", t::valor(tr, "placa")) + _c("Volumes", t::valor(vol, "qVol") + " " + t::valor(vol, "esp")) + _c("Peso líquido", t::brl(t::valor(vol, "pesoL"))) + _c("Peso bruto", t::brl(t::valor(vol, "pesoB"))) + "</div>"
+        + "<h2>Produtos</h2><table><thead><tr><th>Código<th>Descrição<th>NCM<th>CST<th>CFOP<th>Un<th>Qtd<th>V. unit.<th>V. total<th>BC ICMS<th>ICMS<th>IPI<th>% ICMS<th>% IPI</thead>" + _itens(xml) + "</table>"
+        + "<h2>Informações complementares</h2><div class='l'><div style='min-height:18mm'>" + t::esc(t::valor(xml, "infCpl")) + "</div></div></body></html>";
+}

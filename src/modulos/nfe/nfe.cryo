@@ -1,0 +1,989 @@
+// ============================================================
+//  nfe.cryo — Nota Fiscal Eletrônica (modelo 55, leiaute 4.00)
+//
+//  Vida de uma nota:
+//    ASSINADA      numerada, assinada e gravada; ainda não autorizada
+//    PROCESSANDO   a SEFAZ recebeu e deu um recibo
+//    AUTORIZADA / REJEITADA / DENEGADA
+//    CANCELADA     depois de autorizada
+//    INUTILIZADA   número que nunca virou nota
+//
+//  Emitir e transmitir são requisições separadas de propósito: quando a
+//  transmissão começa, o XML assinado já está confirmado no banco. Se a
+//  resposta se perder (queda, tempo esgotado), a nota continua ASSINADA
+//  e transmitir de novo manda o MESMO XML; se a SEFAZ já o tinha, ela
+//  responde duplicidade (204) e o módulo busca o protocolo pela chave.
+//  Nunca se troca o número para "tentar de novo".
+//
+//  Impostos: nenhuma alíquota é presumida, salvo as de teste de IBS/CBS
+//  de 2026, que são de lei. O que falta vira pendência, não palpite.
+// ============================================================
+
+import "../../nucleo/contrato.cryo"    as k;
+import "../../nucleo/persist.cryo"     as db;
+import "../../nucleo/form.cryo"        as form;
+import "../../nucleo/eventos.cryo"     as ev;
+import "../cadastros/cadastros.cryo"   as cadastros;
+import "../pedidos/pedidos.cryo"       as pedidos;
+import "texto.cryo"                    as t;
+import "calculo.cryo"                  as calc;
+import "documento.cryo"                as doc;
+import "sefaz.cryo"                    as sefaz;
+import "danfe.cryo"                    as danfe;
+
+const int DIA_MS = 86400000;
+const string APLICATIVO = "EMP 0.5";
+
+struct ProdutoFiscal {
+    string codigo;
+    string ncm;
+    string cest;
+    string origem;
+    string ean;
+    number preco;
+}
+
+struct Nota {
+    string id;              // ambiente-serie-numero
+    string ambiente;
+    int serie;
+    int numero;
+    string chave;
+    string cnf;
+    string status;
+    int emissao;
+    int pedido;
+    string cliente;
+    string nome;
+    string uf;
+    string operacao;
+    int valor;              // centavos
+    string protocolo;
+    int autorizada_em;
+    string cstat;
+    string motivo;
+    string recibo;
+    int correcoes;
+    string formulario;      // o que foi pedido, para refazer uma rejeitada
+    string usuario;
+}
+
+// ── estado ────────────────────────────────────────────────
+
+string _dir = "";
+map<string,string> _emit = {};          // emitente e numeração
+map<string,string> _aliquotas = {};     // ano -> json(Aliquotas)
+map<string,string> _produtos = {};
+map<string,string> _dest = {};          // código do cliente -> json(Pessoa)
+map<string,string> _regras = {};
+map<string,string> _notas = {};
+
+// Conversas com a SEFAZ em andamento. Só em memória: se o processo cair,
+// a nota gravada diz em que pé está. Não é zerado em iniciar(): depois de
+// uma gravação desfeita as respostas ainda chegam.
+map<string,int> _bilhete = {};          // id da nota (ou "status", "inut") -> http_poll
+map<string,string> _servico = {};
+map<string,string> _anexo = {};         // evento assinado à espera da resposta
+map<string,int> _tentar_em = {};        // nota PROCESSANDO -> quando consultar o recibo
+string _situacao_sefaz = "";
+
+fn _agora_ano() -> int ={
+    return t::data(now_ms(), _fuso()).ano;
+}
+
+fn _cfg(string nome) -> string ={
+    return form::campo(_emit, nome);
+}
+
+fn _fuso() -> string ={
+    return t::fuso_da_uf(_cfg("uf"));
+}
+
+fn _ambiente() -> string ={
+    return form::campo_ou(_emit, "ambiente", "2");
+}
+
+fn _nota(string id) -> Nota ={
+    return json_decode(_notas[id]) as Nota;
+}
+
+fn _gravar(Nota n) ={
+    _notas[n.id] = json_encode(n);
+    db::gravar(_dir, "notas", n.id, _notas[n.id]);
+}
+
+fn _gravar_emit(string nome, string valor) ={
+    _emit[nome] = valor;
+    db::gravar(_dir, "emitente", nome, valor);
+}
+
+fn _publicar(string tipo, Nota n) ={
+    ev::publicar(tipo, "nfe", "nota=" + n.id + "&chave=" + n.chave + "&numero=" + to_string(n.numero) + "&pedido=" + to_string(n.pedido)
+        + "&cliente=" + url_encode(n.cliente) + "&valor=" + t::reais(n.valor) + "&ambiente=" + n.ambiente);
+}
+
+fn _perfil_fiscal(k::Requisicao r) -> bool ={
+    return r.perfil == "admin" || r.perfil == "fiscal";
+}
+
+// ── cadastros fiscais ─────────────────────────────────────
+
+fn _pessoa(map<string,string> f) -> doc::Pessoa ={
+    string ie = t::digitos(form::campo(f, "ie"));
+    return doc::Pessoa {
+        documento: t::documento(form::campo(f, "documento")), nome: t::limpo(form::campo(f, "nome"), 60),
+        fantasia: t::limpo(form::campo(f, "fantasia"), 60), ie: ie,
+        ind_ie: form::campo_ou(f, "ind_ie", len(ie) > 0 ? "1" : "9"), crt: form::campo(f, "crt"),
+        logradouro: t::limpo(form::campo(f, "logradouro"), 60), numero: t::limpo(form::campo_ou(f, "numero", "S/N"), 60),
+        complemento: t::limpo(form::campo(f, "complemento"), 60), bairro: t::limpo(form::campo(f, "bairro"), 60),
+        cod_municipio: t::digitos(form::campo(f, "cod_municipio")), municipio: t::limpo(form::campo(f, "municipio"), 60),
+        uf: upper(form::campo(f, "uf")), cep: t::digitos(form::campo(f, "cep")), fone: t::digitos(form::campo(f, "fone")),
+        email: t::limpo(form::campo(f, "email"), 60)
+    };
+}
+
+fn _erros_pessoa(doc::Pessoa p) -> string[] ={
+    string[] e = [];
+    if (len(p.documento) == 11) {
+        if (!t::cpf_valido(p.documento)) { e = concat(e, ["CPF inválido"]); }
+    } else if (!t::cnpj_valido(p.documento)) {
+        e = concat(e, ["CNPJ inválido"]);
+    }
+    if (len(p.nome) < 2) { e = concat(e, ["nome obrigatório"]); }
+    if (len(p.logradouro) < 2) { e = concat(e, ["logradouro obrigatório"]); }
+    if (len(p.bairro) < 2) { e = concat(e, ["bairro obrigatório"]); }
+    if (len(p.municipio) < 2) { e = concat(e, ["município obrigatório"]); }
+    string cuf = t::codigo_uf(p.uf);
+    if (len(cuf) == 0) { e = concat(e, ["UF inválida"]); }
+    if (len(p.cod_municipio) != 7) {
+        e = concat(e, ["código IBGE do município tem 7 dígitos"]);
+    } else if (len(cuf) > 0 && !starts_with(p.cod_municipio, cuf)) {
+        e = concat(e, ["código IBGE " + p.cod_municipio + " não é de " + p.uf]);
+    }
+    if (len(p.cep) != 8) { e = concat(e, ["CEP tem 8 dígitos"]); }
+    if (len(p.fone) > 0 && (len(p.fone) < 6 || len(p.fone) > 14)) { e = concat(e, ["telefone inválido"]); }
+    if (len(p.ie) > 0 && len(p.ie) < 2 || len(p.ie) > 14) { e = concat(e, ["inscrição estadual inválida"]); }
+    if (p.ind_ie != "1" && p.ind_ie != "2" && p.ind_ie != "9") { e = concat(e, ["indicador de IE deve ser 1, 2 ou 9"]); }
+    if (p.ind_ie == "1" && len(p.ie) == 0) { e = concat(e, ["contribuinte de ICMS precisa da inscrição estadual"]); }
+    return e;
+}
+
+fn _422(string[] erros) -> k::Resposta ={
+    return k::json(422, "{\"erro\":" + json_encode(join(erros, "; ")) + ",\"pendencias\":" + json_encode(erros) + "}");
+}
+
+fn _emitente() -> doc::Pessoa ={
+    return _pessoa(_emit);
+}
+
+fn _chave_numero(string ambiente, int serie) -> string ={
+    return "proximo_" + ambiente + "_" + to_string(serie);
+}
+
+fn _proximo(string ambiente, int serie) -> int ={
+    return form::inteiro(_emit, _chave_numero(ambiente, serie), 1);
+}
+
+fn _serie() -> int ={
+    return form::inteiro(_emit, "serie", 1);
+}
+
+fn _numero_usado(string ambiente, int serie, int numero) -> bool ={
+    return has(_notas, ambiente + "-" + to_string(serie) + "-" + to_string(numero));
+}
+
+fn _config_json() -> string ={
+    return "{\"emitente\":" + json_encode(_emitente()) + ",\"configurado\":" + to_string(len(_cfg("documento")) > 0)
+        + ",\"ambiente\":" + json_encode(_ambiente()) + ",\"serie\":" + to_string(_serie())
+        + ",\"proximo\":" + to_string(_proximo(_ambiente(), _serie())) + ",\"ano\":" + to_string(_agora_ano())
+        + ",\"certificado\":" + json_encode(sefaz::certificado()) + ",\"sefaz\":" + json_encode(_situacao_sefaz) + "}";
+}
+
+fn _salvar_config(k::Requisicao r) -> k::Resposta ={
+    map<string,string> f = form::ler(r.corpo);
+    doc::Pessoa p = _pessoa(f);
+    string[] e = _erros_pessoa(p);
+    if (len(p.documento) != 14) { e = concat(e, ["o emitente precisa de CNPJ"]); }
+    if (len(p.ie) == 0) { e = concat(e, ["o emitente precisa de inscrição estadual"]); }
+    if (len(p.crt) != 1 || !contains("1234", p.crt)) { e = concat(e, ["regime tributário (CRT) deve ser 1, 2, 3 ou 4"]); }
+    string amb = form::campo_ou(f, "ambiente", _ambiente());
+    if (amb != "1" && amb != "2") { e = concat(e, ["ambiente deve ser 1 (produção) ou 2 (homologação)"]); }
+    int serie = form::inteiro(f, "serie", _serie());
+    if (serie < 0 || serie > 889) { e = concat(e, ["série deve ir de 0 a 889"]); }
+    int prox = form::inteiro(f, "proximo", _proximo(amb, serie));
+    if (prox < 1 || prox > 999999999) { e = concat(e, ["próximo número inválido"]); }
+    if (_numero_usado(amb, serie, prox)) { e = concat(e, ["o número " + to_string(prox) + " já foi usado nesta série"]); }
+    if (len(e) > 0) { return _422(e); }
+    for (string c in ["documento", "nome", "fantasia", "ie", "crt", "logradouro", "numero", "complemento", "bairro", "cod_municipio", "municipio", "uf", "cep", "fone"]) {
+        _gravar_emit(c, form::campo(f, c));
+    }
+    _gravar_emit("uf", p.uf);
+    _gravar_emit("ambiente", amb);
+    _gravar_emit("serie", to_string(serie));
+    _gravar_emit(_chave_numero(amb, serie), to_string(prox));
+    return k::ok(_config_json());
+}
+
+fn _salvar_produto(k::Requisicao r) -> k::Resposta ={
+    map<string,string> f = form::ler(r.corpo);
+    string cod = upper(form::campo(f, "codigo"));
+    if (!cadastros::existe(cod)) { return k::erro(422, "produto " + cod + " não cadastrado"); }
+    ProdutoFiscal p = ProdutoFiscal {
+        codigo: cod, ncm: t::digitos(form::campo(f, "ncm")), cest: t::digitos(form::campo(f, "cest")),
+        origem: form::campo_ou(f, "origem", "0"), ean: t::digitos(form::campo(f, "ean")), preco: form::numero(f, "preco", 0.0)
+    };
+    string[] e = [];
+    if (len(p.ncm) != 8) { e = concat(e, ["NCM tem 8 dígitos"]); }
+    if (len(p.cest) != 0 && len(p.cest) != 7) { e = concat(e, ["CEST tem 7 dígitos"]); }
+    if (len(p.origem) != 1 || !contains("012345678", p.origem)) { e = concat(e, ["origem deve ir de 0 a 8"]); }
+    if (len(p.ean) > 0 && len(p.ean) != 8 && (len(p.ean) < 12 || len(p.ean) > 14)) { e = concat(e, ["GTIN/EAN tem 8, 12, 13 ou 14 dígitos"]); }
+    if (p.preco < 0.0) { e = concat(e, ["preço não pode ser negativo"]); }
+    if (len(e) > 0) { return _422(e); }
+    _produtos[cod] = json_encode(p);
+    db::gravar(_dir, "produtos", cod, _produtos[cod]);
+    return k::criado(_produtos[cod]);
+}
+
+fn _salvar_destinatario(k::Requisicao r) -> k::Resposta ={
+    map<string,string> f = form::ler(r.corpo);
+    string cod = upper(form::campo(f, "cliente"));
+    if (!pedidos::cliente_existe(cod)) { return k::erro(422, "cliente " + cod + " não cadastrado"); }
+    doc::Pessoa p = _pessoa(f);
+    string[] e = _erros_pessoa(p);
+    if (len(e) > 0) { return _422(e); }
+    _dest[cod] = json_encode(p);
+    db::gravar(_dir, "destinatarios", cod, _dest[cod]);
+    return k::criado(_dest[cod]);
+}
+
+fn _pct(map<string,string> f, string nome) -> int ={
+    return t::aliquota(form::numero(f, nome, 0.0));
+}
+
+fn _salvar_regra(k::Requisicao r) -> k::Resposta ={
+    map<string,string> f = form::ler(r.corpo);
+    string op = upper(t::limpo(form::campo(f, "operacao"), 60));
+    string uf = upper(form::campo_ou(f, "uf", "*"));
+    string ncm = form::campo_ou(f, "ncm", "*");
+    if (ncm != "*") { ncm = t::digitos(ncm); }
+    calc::Regra g = calc::Regra {
+        id: op + "|" + uf + "|" + ncm, operacao: op, uf: uf, ncm: ncm, cfop: t::digitos(form::campo(f, "cfop")),
+        icms_cst: t::digitos(form::campo(f, "icms_cst")), icms_aliq: _pct(f, "icms_aliq"), icms_reducao: _pct(f, "icms_reducao"),
+        st_mva: _pct(f, "st_mva"), st_aliq: _pct(f, "st_aliq"), sn_credito: _pct(f, "sn_credito"),
+        ipi_cst: t::digitos(form::campo(f, "ipi_cst")), ipi_aliq: _pct(f, "ipi_aliq"), ipi_enq: form::campo_ou(f, "ipi_enq", "999"),
+        pis_cst: t::digitos(form::campo(f, "pis_cst")), pis_aliq: _pct(f, "pis_aliq"),
+        cofins_cst: t::digitos(form::campo(f, "cofins_cst")), cofins_aliq: _pct(f, "cofins_aliq"),
+        ibs_cst: t::digitos(form::campo_ou(f, "ibs_cst", "000")), ibs_classe: t::digitos(form::campo_ou(f, "ibs_classe", "000001")),
+        ibs_reducao: _pct(f, "ibs_reducao"), cbs_reducao: _pct(f, "cbs_reducao")
+    };
+    string[] e = [];
+    if (len(op) == 0) { e = concat(e, ["operação obrigatória (é a natureza que sai na nota, ex.: VENDA)"]); }
+    if (uf != "*" && uf != "DENTRO" && uf != "FORA" && len(t::codigo_uf(uf)) == 0) { e = concat(e, ["UF deve ser uma sigla, DENTRO (do estado), FORA ou *"]); }
+    if (ncm != "*" && (len(ncm) < 2 || len(ncm) > 8)) { e = concat(e, ["NCM da regra: de 2 a 8 dígitos, ou *"]); }
+    if (len(g.cfop) != 4 || !contains("56", g.cfop[0..1])) { e = concat(e, ["CFOP de saída tem 4 dígitos e começa com 5 ou 6"]); }
+    if (!calc::icms_aceito(g.icms_cst)) { e = concat(e, ["ICMS " + g.icms_cst + " ainda não é suportado (aceitos: CST 00 10 20 40 41 50 60, CSOSN 101 102 103 300 400 500)"]); }
+    if ((g.icms_cst == "00" || g.icms_cst == "10" || g.icms_cst == "20") && g.icms_aliq == 0) { e = concat(e, ["ICMS " + g.icms_cst + " precisa de alíquota"]); }
+    if (g.icms_cst == "20" && g.icms_reducao == 0) { e = concat(e, ["ICMS 20 precisa do percentual de redução"]); }
+    if (g.icms_cst == "10" && g.st_aliq == 0) { e = concat(e, ["ICMS 10 precisa da alíquota interna da ST"]); }
+    if (len(g.ipi_cst) > 0 && !contains(" 50 51 52 53 54 55 99 ", " " + g.ipi_cst + " ")) { e = concat(e, ["CST de IPI de saída: 50 a 55 ou 99"]); }
+    for (string c in [g.pis_cst, g.cofins_cst]) {
+        if (!contains(" 01 02 04 05 06 07 08 09 49 99 ", " " + c + " ") || len(c) != 2) { e = concat(e, ["CST de PIS/COFINS \"" + c + "\" não é suportado (01 02 04 a 09 49 99)"]); }
+    }
+    if (!calc::ibs_aceito(g.ibs_cst) || len(g.ibs_cst) != 3) { e = concat(e, ["CST de IBS/CBS suportados: 000 200 400 410"]); }
+    if (len(g.ibs_classe) != 6 || !starts_with(g.ibs_classe, g.ibs_cst)) { e = concat(e, ["cClassTrib tem 6 dígitos e começa com o CST de IBS/CBS"]); }
+    if (g.ibs_cst == "200" && g.ibs_reducao + g.cbs_reducao == 0) { e = concat(e, ["IBS/CBS 200 precisa da redução"]); }
+    if (g.ibs_cst != "200" && g.ibs_reducao + g.cbs_reducao > 0) { e = concat(e, ["redução de IBS/CBS só no CST 200"]); }
+    for (int a in [g.icms_aliq, g.icms_reducao, g.st_aliq, g.sn_credito, g.ipi_aliq, g.pis_aliq, g.cofins_aliq, g.ibs_reducao, g.cbs_reducao]) {
+        if (a < 0 || a > 1000000) { e = concat(e, ["percentual fora de 0 a 100"]); }
+    }
+    if (g.st_mva < 0) { e = concat(e, ["MVA não pode ser negativa"]); }
+    if (len(e) > 0) { return _422(e); }
+    _regras[g.id] = json_encode(g);
+    db::gravar(_dir, "regras", g.id, _regras[g.id]);
+    return k::criado(_regras[g.id]);
+}
+
+fn _salvar_aliquotas(k::Requisicao r) -> k::Resposta ={
+    map<string,string> f = form::ler(r.corpo);
+    int ano = form::inteiro(f, "ano", 0);
+    if (ano < 2026 || ano > 2099) { return k::erro(422, "ano inválido"); }
+    calc::Aliquotas a = calc::Aliquotas { cbs: _pct(f, "cbs"), ibs_uf: _pct(f, "ibs_uf"), ibs_mun: _pct(f, "ibs_mun") };
+    if (min(a.cbs, min(a.ibs_uf, a.ibs_mun)) < 0 || a.cbs + a.ibs_uf + a.ibs_mun > 500000) { return k::erro(422, "alíquotas inválidas"); }
+    _aliquotas[to_string(ano)] = json_encode(a);
+    db::gravar(_dir, "aliquotas", to_string(ano), _aliquotas[to_string(ano)]);
+    return k::ok(json_encode(_aliquotas));
+}
+
+// A regra mais específica: UF exata, depois DENTRO/FORA, depois *; entre
+// iguais, o NCM mais longo.
+fn _regra(string operacao, string uf, string ncm) -> string ={
+    string lado = uf == _cfg("uf") ? "DENTRO" : "FORA";
+    string melhor = "";
+    int pontos = -1;
+    for (string id in keys(_regras)) {
+        string[] p = split(id, "|");
+        if (p[0] != operacao) { continue; }
+        int s = 0;
+        if (p[1] == uf) { s = 200; } else if (p[1] == lado) { s = 100; } else if (p[1] != "*") { continue; }
+        if (p[2] != "*") {
+            if (!starts_with(ncm, p[2])) { continue; }
+            s = s + len(p[2]);
+        }
+        if (s > pontos) { pontos = s; melhor = id; }
+    }
+    return melhor;
+}
+
+// ── emissão ───────────────────────────────────────────────
+
+struct Preparo {
+    doc::Dados dados;
+    string[] pendencias;
+    int pedido;
+    string cliente;
+}
+
+// "PROD:qtd[:preço];..." — preço vazio usa o do cadastro fiscal.
+fn _itens(string texto) -> string[] ={
+    string[] l = [];
+    for (string p in split(texto, ";")) {
+        if (len(trim(p)) > 0) { l = concat(l, [trim(p)]); }
+    }
+    return l;
+}
+
+fn _nota_do_pedido(int pedido, string exceto) -> string ={
+    for (string id in keys(_notas)) {
+        if (id == exceto || !contains(_notas[id], "\"pedido\":" + to_string(pedido) + ",")) { continue; }
+        Nota n = _nota(id);
+        if (n.pedido == pedido && n.ambiente == _ambiente() && n.status != "CANCELADA" && n.status != "INUTILIZADA") { return id; }
+    }
+    return "";
+}
+
+fn _preparar(map<string,string> f, int serie, int numero, string cnf, string refazendo) -> Preparo ={
+    string[] e = [];
+    doc::Pessoa emi = _emitente();
+    if (len(_cfg("documento")) == 0) { e = concat(e, ["configure o emitente"]); }
+    int ped = form::inteiro(f, "pedido", 0);
+    string cliente = upper(form::campo(f, "cliente"));
+    string[] itens = _itens(form::campo(f, "itens"));
+    if (ped > 0) {
+        pedidos::Pedido p = pedidos::pedido(ped);
+        if (p.id == 0) { e = concat(e, ["pedido " + to_string(ped) + " não existe"]); }
+        if (p.status == "CANCELADO") { e = concat(e, ["pedido " + to_string(ped) + " está cancelado"]); }
+        string outra = _nota_do_pedido(ped, refazendo);
+        if (len(outra) > 0) { e = concat(e, ["o pedido " + to_string(ped) + " já tem a nota " + outra]); }
+        cliente = p.cliente;
+        if (len(itens) == 0) {
+            for (pedidos::ItemPedido i in p.itens) { itens = concat(itens, [i.produto + ":" + to_string(i.quantidade)]); }
+        }
+    }
+    doc::Pessoa des = emi;
+    if (!has(_dest, cliente)) {
+        e = concat(e, [len(cliente) == 0 ? "informe o pedido ou o cliente" : "cliente " + cliente + " sem dados fiscais (endereço, CNPJ, IE)"]);
+    } else {
+        des = json_decode(_dest[cliente]) as doc::Pessoa;
+    }
+    if (len(itens) == 0) { e = concat(e, ["nota sem itens"]); }
+    if (len(itens) > 990) { e = concat(e, ["no máximo 990 itens por nota"]); }
+
+    string operacao = upper(form::campo_ou(f, "operacao", "VENDA"));
+    bool dentro = des.uf == emi.uf;
+    calc::Item[] linhas = [];
+    calc::Regra[] regras = [];
+    int[] pesos = [];
+    for (string it in itens) {
+        string[] p = split(it, ":");
+        string cod = upper(trim(p[0]));
+        if (!cadastros::existe(cod)) { e = concat(e, ["produto " + cod + " não cadastrado"]); continue; }
+        if (!has(_produtos, cod)) { e = concat(e, ["produto " + cod + " sem dados fiscais (NCM, origem, preço)"]); continue; }
+        ProdutoFiscal pf = json_decode(_produtos[cod]) as ProdutoFiscal;
+        cadastros::Produto base = cadastros::produto(cod);
+        number q = 0.0;
+        if (len(p) > 1) { q = parse_number(replace(trim(p[1]), ",", ".")) ?? 0.0; }
+        number preco = pf.preco;
+        if (len(p) > 2 && len(trim(p[2])) > 0) { preco = parse_number(replace(trim(p[2]), ",", ".")) ?? -1.0; }
+        // Quatro casas, como vai no XML: quantidade x preço tem de dar o total.
+        preco = round(preco * 10000.0) / 10000.0;
+        if (q <= 0.0) { e = concat(e, [cod + ": quantidade inválida"]); continue; }
+        if (preco <= 0.0) { e = concat(e, [cod + ": sem preço"]); continue; }
+        string rid = _regra(operacao, des.uf, pf.ncm);
+        if (len(rid) == 0) { e = concat(e, ["sem regra fiscal para " + operacao + ", destino " + des.uf + ", NCM " + pf.ncm]); continue; }
+        calc::Regra g = json_decode(_regras[rid]) as calc::Regra;
+        if (g.cfop[0..1] != (dentro ? "5" : "6")) { e = concat(e, [cod + ": CFOP " + g.cfop + " não serve para destino " + des.uf]); }
+        bool simples = emi.crt == "1" || emi.crt == "4";
+        if (simples != (len(g.icms_cst) == 3)) { e = concat(e, [cod + ": a regra usa " + (simples ? "CST, e emitente do Simples usa CSOSN" : "CSOSN, e emitente do regime normal usa CST")]); }
+        int v = t::centavos(q * preco);
+        linhas = concat(linhas, [calc::Item {
+            produto: t::limpo(cod, 60), descricao: t::limpo(base.descricao, 120), ncm: pf.ncm, cest: pf.cest, origem: pf.origem, ean: pf.ean,
+            unidade: t::limpo(upper(base.unidade), 6), quantidade: q, preco: preco, valor: v, frete: 0, desconto: 0, outras: 0
+        }]);
+        regras = concat(regras, [g]);
+        pesos = concat(pesos, [v]);
+    }
+    int frete = t::centavos(form::numero(f, "valor_frete", 0.0));
+    int desconto = t::centavos(form::numero(f, "desconto", 0.0));
+    int outras = t::centavos(form::numero(f, "outras", 0.0));
+    int soma = 0;
+    for (int v in pesos) { soma = soma + v; }
+    if (min(frete, min(desconto, outras)) < 0) { e = concat(e, ["frete, desconto e outras despesas não podem ser negativos"]); }
+    if (desconto >= soma && soma > 0) { e = concat(e, ["desconto maior que o valor dos produtos"]); }
+    if (len(linhas) > 0) {
+        int[] fr = calc::ratear(frete, pesos);
+        int[] de = calc::ratear(desconto, pesos);
+        int[] ou = calc::ratear(outras, pesos);
+        calc::Item[] com = [];
+        for (int n in 0..len(linhas)) {
+            calc::Item i = linhas[n];
+            i.frete = fr[n];
+            i.desconto = de[n];
+            i.outras = ou[n];
+            com = concat(com, [i]);
+        }
+        linhas = com;
+    }
+
+    bool final = form::campo(f, "consumidor_final") == "1" || des.ind_ie == "9";
+    if (final && des.ind_ie == "9" && !dentro && emi.crt == "3") {
+        e = concat(e, ["venda interestadual a não contribuinte exige partilha do ICMS (DIFAL), que o EMP ainda não calcula"]);
+    }
+    string presenca = form::campo_ou(f, "presenca", "9");
+    if (len(presenca) != 1 || !contains("0123459", presenca)) { e = concat(e, ["indicador de presença inválido"]); }
+    string modfrete = form::campo_ou(f, "frete", "9");
+    if (len(modfrete) != 1 || !contains("012349", modfrete)) { e = concat(e, ["modalidade de frete inválida"]); }
+    string tdoc = t::documento(form::campo(f, "transp_documento"));
+    if (len(tdoc) > 0 && !t::cnpj_valido(tdoc) && !t::cpf_valido(tdoc)) { e = concat(e, ["CNPJ/CPF do transportador inválido"]); }
+    string placa = t::documento(form::campo(f, "placa"));
+    if (len(placa) > 0 && len(placa) != 7) { e = concat(e, ["placa inválida"]); }
+    string pag = form::campo_ou(f, "pagamento", "15");
+    if (!contains(" 01 02 03 04 05 14 15 16 17 18 90 ", " " + pag + " ")) { e = concat(e, ["forma de pagamento inválida"]); }
+
+    int agora = now_ms();
+    calc::Aliquotas aliq = calc::Aliquotas { cbs: 0, ibs_uf: 0, ibs_mun: 0 };
+    bool com_ibs = emi.crt == "3";
+    string ano = to_string(t::data(agora, _fuso()).ano);
+    if (com_ibs) {
+        if (has(_aliquotas, ano)) {
+            aliq = json_decode(_aliquotas[ano]) as calc::Aliquotas;
+        } else {
+            e = concat(e, ["cadastre as alíquotas de IBS e CBS de " + ano + " (e confira as regras: PIS e COFINS deixam de existir em 2027)"]);
+        }
+    }
+
+    doc::Parcela[] nenhuma = [];
+    doc::Dados d = doc::Dados {
+        ambiente: _ambiente(), serie: serie, numero: numero, cnf: cnf, emissao: agora, fuso: _fuso(), natureza: operacao,
+        consumidor_final: final, presenca: presenca, emitente: emi, destinatario: des, itens: linhas, regras: regras,
+        aliquotas: aliq, com_ibs: com_ibs, frete_mod: modfrete, transp_doc: tdoc, transp_nome: t::limpo(form::campo(f, "transp_nome"), 60),
+        placa: placa, placa_uf: upper(form::campo(f, "placa_uf")), volumes: form::inteiro(f, "volumes", 0), especie: t::limpo(form::campo(f, "especie"), 60),
+        peso_liquido: form::numero(f, "peso_liquido", 0.0), peso_bruto: form::numero(f, "peso_bruto", 0.0), pagamento: pag, parcelas: nenhuma,
+        pedido: ped > 0 ? to_string(ped) : "", observacao: t::limpo(form::campo(f, "observacao"), 2000), versao: APLICATIVO
+    };
+    // Prazos "30/60/90" -> duplicatas.
+    string prazos = form::campo(f, "prazos");
+    if (len(prazos) > 0 && pag != "90" && len(linhas) > 0) {
+        string[] dias = split(prazos, "/");
+        int total = calc::totais(linhas, doc::impostos(d)).nota;
+        int[] valores = calc::parcelas(total, len(dias));
+        doc::Parcela[] ps = [];
+        int antes = -1;
+        for (int n in 0..len(dias)) {
+            int dd = parse_int(trim(dias[n])) ?? -1;
+            if (dd <= antes || dd > 3650) { e = concat(e, ["prazos devem ser dias crescentes, ex.: 30/60/90"]); break; }
+            antes = dd;
+            ps = concat(ps, [doc::Parcela { vencimento: t::data_iso(agora + dd * DIA_MS, _fuso()), valor: valores[n] }]);
+        }
+        d.parcelas = ps;
+    }
+    return Preparo { dados: d, pendencias: e, pedido: ped, cliente: cliente };
+}
+
+fn _resumo(Preparo p) -> string ={
+    calc::Imposto[] imp = doc::impostos(p.dados);
+    string[] itens = [];
+    for (int n in 0..len(p.dados.itens)) {
+        calc::Regra g = p.dados.regras[n];
+        itens = concat(itens, ["{\"item\":" + json_encode(p.dados.itens[n]) + ",\"imposto\":" + json_encode(imp[n]) + ",\"cfop\":" + json_encode(g.cfop) + ",\"cst\":" + json_encode(g.icms_cst) + "}"]);
+    }
+    return "{\"pendencias\":" + json_encode(p.pendencias) + ",\"totais\":" + json_encode(calc::totais(p.dados.itens, imp))
+        + ",\"itens\":[" + join(itens, ",") + "],\"ambiente\":" + json_encode(p.dados.ambiente) + ",\"cliente\":" + json_encode(p.cliente) + "}";
+}
+
+fn _erro_certificado() -> string ={
+    map<string,string> c = sefaz::certificado();
+    if (len(c["erro"]) > 0) { return c["erro"]; }
+    // Matriz assina por filial: basta a raiz do CNPJ.
+    string cnpj = t::documento(_cfg("documento"));
+    if (len(c["cnpj"]) == 14 && c["cnpj"][0..8] != cnpj[0..8]) { return "o certificado é do CNPJ " + c["cnpj"] + ", não do emitente"; }
+    return "";
+}
+
+// Monta, assina e grava. `refazendo` = id da rejeitada que cede o número.
+fn _assinar_nota(string corpo, string usuario, string refazendo) -> k::Resposta ={
+    map<string,string> f = form::ler(corpo);
+    int serie = _serie();
+    int numero = _proximo(_ambiente(), serie);
+    string cnf = "";
+    int correcoes = 0;
+    if (len(refazendo) > 0) {
+        Nota velha = _nota(refazendo);
+        serie = velha.serie;
+        numero = velha.numero;
+        cnf = velha.cnf;
+    } else {
+        while (_numero_usado(_ambiente(), serie, numero)) { numero = numero + 1; }
+        cnf = t::codigo_numerico(numero);
+    }
+    Preparo p = _preparar(f, serie, numero, cnf, refazendo);
+    if (len(p.pendencias) > 0) { return _422(p.pendencias); }
+    string ce = _erro_certificado();
+    if (len(ce) > 0) { return k::erro(422, ce); }
+    doc::Dados d = p.dados;
+    string chave = t::chave(t::codigo_uf(d.emitente.uf), d.emissao, d.fuso, d.emitente.documento, serie, numero, cnf);
+    string xml = sefaz::nfe(doc::infnfe(d, chave));
+    Nota n = Nota {
+        id: d.ambiente + "-" + to_string(serie) + "-" + to_string(numero), ambiente: d.ambiente, serie: serie, numero: numero,
+        chave: chave, cnf: cnf, status: "ASSINADA", emissao: d.emissao, pedido: p.pedido, cliente: p.cliente, nome: d.destinatario.nome,
+        uf: d.destinatario.uf, operacao: d.natureza, valor: calc::totais(d.itens, doc::impostos(d)).nota, protocolo: "", autorizada_em: 0,
+        cstat: "", motivo: "", recibo: "", correcoes: 0, formulario: corpo, usuario: usuario
+    };
+    db::gravar(_dir, "xml", n.id, xml);
+    _gravar(n);
+    if (len(refazendo) == 0) { _gravar_emit(_chave_numero(d.ambiente, serie), to_string(numero + 1)); }
+    return k::criado(_notas[n.id]);
+}
+
+// ── transmissão ───────────────────────────────────────────
+
+fn _chamar(string quem, string servico, string ambiente, string mensagem) ={
+    _bilhete[quem] = sefaz::enviar(_cfg("uf"), ambiente, servico == "cancelar" || servico == "corrigir" ? "evento" : servico, mensagem);
+    _servico[quem] = servico;
+}
+
+fn _lote() -> string ={
+    return to_string(now_ms());
+}
+
+fn _autorizar(Nota n) ={
+    if (len(n.recibo) > 0) {
+        _chamar(n.id, "recibo", n.ambiente, sefaz::recibo(n.ambiente, n.recibo));
+        return;
+    }
+    _chamar(n.id, "autorizar", n.ambiente, sefaz::lote_nfe(_lote(), db::ler(_dir, "xml", n.id)));
+}
+
+fn _consultar(Nota n) ={
+    _chamar(n.id, "consultar", n.ambiente, sefaz::consulta(n.ambiente, n.chave));
+}
+
+fn _anotar(Nota n, string status, string cstat, string motivo) ={
+    n.status = status;
+    n.cstat = cstat;
+    n.motivo = motivo;
+    _gravar(n);
+}
+
+// Protocolo de autorização (na resposta do lote, do recibo ou da consulta).
+fn _protocolo(Nota n, string prot) ={
+    string c = t::valor(prot, "cStat");
+    string motivo = t::valor(prot, "xMotivo");
+    if (t::valor(prot, "chNFe") != n.chave) {
+        _anotar(n, n.status, c, "resposta da SEFAZ é de outra chave: " + motivo);
+        return;
+    }
+    if (c == "100" || c == "150") {
+        string xml = db::ler(_dir, "xml", n.id);
+        string dig = t::valor(prot, "digVal");
+        if (len(dig) > 0 && dig != t::valor(xml, "DigestValue")) {
+            _anotar(n, n.status, c, "a SEFAZ autorizou esta chave com outro conteúdo; confira no portal antes de seguir");
+            return;
+        }
+        db::gravar(_dir, "xml", n.id, "<?xml version=\"1.0\" encoding=\"UTF-8\"?><nfeProc xmlns=\"http://www.portalfiscal.inf.br/nfe\" versao=\"4.00\">" + xml + prot + "</nfeProc>");
+        n.protocolo = t::valor(prot, "nProt");
+        n.autorizada_em = now_ms();
+        _anotar(n, "AUTORIZADA", c, motivo);
+        _publicar("nfe.autorizada", n);
+        return;
+    }
+    if (c == "110" || c == "205" || c == "301" || c == "302" || c == "303") {
+        _anotar(n, "DENEGADA", c, motivo);
+        _publicar("nfe.denegada", n);
+        return;
+    }
+    if (c == "204") {       // já está lá: a resposta anterior se perdeu
+        _anotar(n, n.status, c, "a SEFAZ já tinha esta nota; buscando o protocolo");
+        _consultar(n);
+        return;
+    }
+    _anotar(n, "REJEITADA", c, motivo);
+    _publicar("nfe.rejeitada", n);
+}
+
+fn _cancelada(Nota n, string evento, string retorno, string motivo) ={
+    db::gravar(_dir, "xml", n.id + "-cancelamento", "<?xml version=\"1.0\" encoding=\"UTF-8\"?><procEventoNFe xmlns=\"http://www.portalfiscal.inf.br/nfe\" versao=\"1.00\">" + evento + retorno + "</procEventoNFe>");
+    _anotar(n, "CANCELADA", t::valor(retorno, "cStat"), motivo);
+    _publicar("nfe.cancelada", n);
+}
+
+fn _resposta_nota(string id, string servico, string xml) ={
+    Nota n = _nota(id);
+    if (servico == "autorizar" || servico == "recibo") {
+        string prot = t::elemento(xml, "protNFe");
+        if (len(prot) > 0) { n.recibo = ""; _protocolo(n, prot); return; }
+        string ret = t::elemento(xml, servico == "recibo" ? "retConsReciNFe" : "retEnviNFe");
+        string c = t::valor(ret, "cStat");
+        string motivo = t::valor(ret, "xMotivo");
+        if (c == "103" || c == "105") {
+            if (c == "103") { n.recibo = t::valor(ret, "nRec"); }
+            _anotar(n, "PROCESSANDO", c, motivo);
+            _tentar_em[id] = now_ms() + 3000;
+            return;
+        }
+        // Recibo desconhecido: volta a mandar a nota.
+        if (c == "106") { n.recibo = ""; }
+        // O lote nem foi processado: a nota não foi julgada.
+        _anotar(n, "ASSINADA", c, motivo);
+        return;
+    }
+    if (servico == "consultar") {
+        string ret = t::elemento(xml, "retConsSitNFe");
+        string c = t::valor(ret, "cStat");
+        string canc = "";
+        for (string p in t::pedacos(ret, "<procEventoNFe")) {
+            if (t::valor(p, "tpEvento") == "110111") { canc = p; }
+        }
+        if (c == "101" || c == "151" || c == "155" || len(canc) > 0) {
+            if (n.status != "CANCELADA") { _cancelada(n, t::elemento(canc, "evento"), t::elemento(canc, "retEvento"), "cancelada (confirmado por consulta)"); }
+            return;
+        }
+        string prot = t::elemento(ret, "protNFe");
+        if (len(prot) > 0 && n.status != "AUTORIZADA") { _protocolo(n, prot); return; }
+        string motivo = t::valor(ret, "xMotivo");
+        if (c == "217") { motivo = "a SEFAZ não tem esta nota: pode transmitir"; }
+        _anotar(n, n.status, c, motivo);
+        return;
+    }
+    // cancelar / corrigir
+    string ret = t::elemento(xml, "retEvento");
+    if (len(ret) == 0) { ret = t::elemento(xml, "retEnvEvento"); }
+    string c = t::valor(ret, "cStat");
+    string motivo = t::valor(ret, "xMotivo");
+    string evento = form::campo(_anexo, id);
+    if (c == "135" || c == "136" || c == "155") {
+        if (servico == "cancelar") { _cancelada(n, evento, ret, motivo); return; }
+        n.correcoes = n.correcoes + 1;
+        db::gravar(_dir, "xml", id + "-correcao-" + to_string(n.correcoes), "<?xml version=\"1.0\" encoding=\"UTF-8\"?><procEventoNFe xmlns=\"http://www.portalfiscal.inf.br/nfe\" versao=\"1.00\">" + evento + ret + "</procEventoNFe>");
+        _anotar(n, n.status, c, "carta de correção registrada");
+        _publicar("nfe.corrigida", n);
+        return;
+    }
+    if (c == "573" && servico == "cancelar") { _anotar(n, n.status, c, "cancelamento já registrado; confirmando"); _consultar(n); return; }
+    if (c == "573") {       // a resposta da carta anterior se perdeu
+        n.correcoes = n.correcoes + 1;
+        _anotar(n, n.status, c, "a SEFAZ já tinha a carta de correção nº " + to_string(n.correcoes) + "; se o texto agora é outro, envie de novo");
+        return;
+    }
+    _anotar(n, n.status, c, (servico == "cancelar" ? "não cancelada: " : "correção recusada: ") + motivo);
+}
+
+fn _resposta_inutilizacao(string xml) ={
+    string ret = t::elemento(xml, "retInutNFe");
+    string c = t::valor(ret, "cStat");
+    string pedido = form::campo(_anexo, "inut");
+    string amb = t::valor(pedido, "tpAmb");
+    int serie = parse_int(t::valor(pedido, "serie")) ?? 0;
+    int de = parse_int(t::valor(pedido, "nNFIni")) ?? 0;
+    int ate = parse_int(t::valor(pedido, "nNFFin")) ?? 0;
+    // 563: já inutilizada (a resposta anterior se perdeu).
+    if (c != "102" && c != "563") {
+        _situacao_sefaz = "inutilização recusada: " + c + " " + t::valor(ret, "xMotivo");
+        return;
+    }
+    db::gravar(_dir, "xml", "inutilizacao-" + amb + "-" + to_string(serie) + "-" + to_string(de) + "-" + to_string(ate), pedido + ret);
+    for (int num in de..ate + 1) {
+        string id = amb + "-" + to_string(serie) + "-" + to_string(num);
+        Nota n = Nota { id: id, ambiente: amb, serie: serie, numero: num, chave: "", cnf: "", status: "INUTILIZADA", emissao: now_ms(), pedido: 0, cliente: "", nome: "", uf: "",
+                        operacao: "", valor: 0, protocolo: "", autorizada_em: 0, cstat: "", motivo: "", recibo: "", correcoes: 0, formulario: "", usuario: "" };
+        if (has(_notas, id)) { n = _nota(id); }
+        n.protocolo = t::valor(ret, "nProt");
+        _anotar(n, "INUTILIZADA", c, t::valor(pedido, "xJust"));
+    }
+    _situacao_sefaz = "números " + to_string(de) + " a " + to_string(ate) + " da série " + to_string(serie) + " inutilizados";
+}
+
+// Recolhe as respostas que chegaram. Chamado no começo de toda requisição
+// do módulo e a cada evento: nunca espera.
+fn _colher() ={
+    for (string quem in keys(_bilhete)) {
+        map<string,string> r = http_poll(_bilhete[quem]);
+        if (len(keys(r)) == 0) { continue; }
+        string servico = _servico[quem];
+        remove(_bilhete, quem);
+        remove(_servico, quem);
+        string xml = r["body"];
+        string falha = r["error"];
+        if (len(falha) == 0 && r["status"] != "200") { falha = "HTTP " + r["status"]; }
+        if (len(falha) == 0 && !contains(xml, "<cStat>")) { falha = "resposta sem cStat"; }
+        if (quem == "status" || quem == "inut") {
+            if (len(falha) > 0) {
+                _situacao_sefaz = "SEFAZ sem resposta: " + falha;
+            } else if (quem == "status") {
+                _situacao_sefaz = t::valor(xml, "cStat") + " " + t::valor(xml, "xMotivo");
+            } else {
+                _resposta_inutilizacao(xml);
+            }
+            continue;
+        }
+        if (!has(_notas, quem)) { continue; }
+        if (len(falha) > 0) {
+            Nota n = _nota(quem);
+            _anotar(n, n.status, "", "SEFAZ sem resposta (" + falha + "); tente de novo, a nota não muda de número");
+            if (n.status == "PROCESSANDO") { _tentar_em[quem] = now_ms() + 15000; }
+            continue;
+        }
+        _resposta_nota(quem, servico, xml);
+    }
+    for (string id in keys(_tentar_em)) {
+        if (now_ms() < _tentar_em[id] || has(_bilhete, id)) { continue; }
+        remove(_tentar_em, id);
+        if (has(_notas, id) && _nota(id).status == "PROCESSANDO") { _autorizar(_nota(id)); }
+    }
+}
+
+fn _vista(string id) -> string ={
+    string j = _notas[id];
+    return j[0..len(j) - 1] + ",\"em_andamento\":" + json_encode(form::campo(_servico, id)) + "}";
+}
+
+fn _transmitir(string id) -> k::Resposta ={
+    Nota n = _nota(id);
+    if (n.status != "ASSINADA" && n.status != "PROCESSANDO") { return k::erro(409, "nota " + id + " está " + n.status); }
+    if (n.ambiente != _ambiente()) { return k::erro(409, "a nota é de outro ambiente (homologação ou produção)"); }
+    string ce = _erro_certificado();
+    if (len(ce) > 0) { return k::erro(422, ce); }
+    _autorizar(n);
+    return k::json(202, _vista(id));
+}
+
+fn _justificativa(string s) -> string ={
+    return t::limpo(s, 255);
+}
+
+fn _cancelar(string id, k::Requisicao r) -> k::Resposta ={
+    Nota n = _nota(id);
+    if (n.status != "AUTORIZADA") { return k::erro(409, "só se cancela nota AUTORIZADA; esta está " + n.status); }
+    string motivo = _justificativa(form::campo(form::ler(r.corpo), "motivo"));
+    if (len(motivo) < 15) { return k::erro(422, "a justificativa precisa de 15 a 255 caracteres"); }
+    string ce = _erro_certificado();
+    if (len(ce) > 0) { return k::erro(422, ce); }
+    string evento = sefaz::evento(doc::cancelamento(n.ambiente, n.chave, t::data_hora_iso(now_ms(), _fuso()), n.protocolo, motivo));
+    _anexo[id] = evento;
+    _chamar(id, "cancelar", n.ambiente, sefaz::lote_evento(_lote(), evento));
+    return k::json(202, _vista(id));
+}
+
+fn _corrigir(string id, k::Requisicao r) -> k::Resposta ={
+    Nota n = _nota(id);
+    if (n.status != "AUTORIZADA") { return k::erro(409, "carta de correção só para nota AUTORIZADA; esta está " + n.status); }
+    string texto = t::limpo(form::campo(form::ler(r.corpo), "texto"), 1000);
+    if (len(texto) < 15) { return k::erro(422, "a correção precisa de 15 a 1000 caracteres"); }
+    if (n.correcoes >= 20) { return k::erro(409, "limite de 20 cartas de correção"); }
+    string ce = _erro_certificado();
+    if (len(ce) > 0) { return k::erro(422, ce); }
+    string evento = sefaz::evento(doc::correcao(n.ambiente, n.chave, n.correcoes + 1, t::data_hora_iso(now_ms(), _fuso()), texto));
+    _anexo[id] = evento;
+    _chamar(id, "corrigir", n.ambiente, sefaz::lote_evento(_lote(), evento));
+    return k::json(202, _vista(id));
+}
+
+fn _inutilizar(k::Requisicao r) -> k::Resposta ={
+    map<string,string> f = form::ler(r.corpo);
+    int serie = form::inteiro(f, "serie", _serie());
+    int de = form::inteiro(f, "de", 0);
+    int ate = form::inteiro(f, "ate", de);
+    string amb = _ambiente();
+    string motivo = _justificativa(form::campo(f, "motivo"));
+    string[] e = [];
+    if (de < 1 || ate < de || ate - de > 999) { e = concat(e, ["faixa inválida (no máximo 1000 números)"]); }
+    if (len(motivo) < 15) { e = concat(e, ["a justificativa precisa de 15 a 255 caracteres"]); }
+    if (ate >= _proximo(amb, serie)) { e = concat(e, ["só se inutiliza número já pulado: o próximo da série é " + to_string(_proximo(amb, serie))]); }
+    if (len(e) == 0) {
+        for (int num in de..ate + 1) {
+            string id = amb + "-" + to_string(serie) + "-" + to_string(num);
+            if (!has(_notas, id)) { continue; }
+            string s = _nota(id).status;
+            // ASSINADA pode já estar autorizada lá sem sabermos: consultar antes.
+            bool livre = s == "REJEITADA" || (s == "ASSINADA" && _nota(id).cstat == "217");
+            if (!livre || has(_bilhete, id)) { e = concat(e, ["o número " + to_string(num) + " está " + s + (s == "ASSINADA" ? " (consulte-o na SEFAZ antes)" : "")]); }
+        }
+    }
+    if (len(e) > 0) { return _422(e); }
+    if (has(_bilhete, "inut")) { return k::erro(409, "há uma inutilização em andamento"); }
+    string ce = _erro_certificado();
+    if (len(ce) > 0) { return k::erro(422, ce); }
+    string pedido = sefaz::inutilizacao(doc::inutilizacao(amb, t::codigo_uf(_cfg("uf")), _agora_ano(), t::documento(_cfg("documento")), serie, de, ate, motivo));
+    _anexo["inut"] = pedido;
+    _situacao_sefaz = "inutilizando...";
+    _chamar("inut", "inutilizar", amb, pedido);
+    return k::json(202, "{\"ok\":true}");
+}
+
+// ── consultas ─────────────────────────────────────────────
+
+fn _valores(map<string,string> m) -> string ={
+    string[] l = [];
+    for (string c in sort(keys(m))) { l = concat(l, [m[c]]); }
+    return "[" + join(l, ",") + "]";
+}
+
+fn _listar(k::Requisicao r) -> string ={
+    string amb = form::campo_ou(_emit, "ambiente", "2");
+    int limite = clamp(parse_int(k::param(r, "n")) ?? 200, 1, 2000);
+    map<string,string> ordem = {};
+    for (string id in keys(_notas)) {
+        if (!starts_with(id, amb + "-")) { continue; }
+        string[] p = split(id, "-");
+        ordem[pad_start(p[1], 3, "0") + pad_start(p[2], 9, "0")] = id;
+    }
+    string[] chaves = sort(keys(ordem));
+    string[] l = [];
+    int i = len(chaves) - 1;
+    while (i >= 0 && len(l) < limite) {
+        l = concat(l, [_vista(ordem[chaves[i]])]);
+        i = i - 1;
+    }
+    return "[" + join(l, ",") + "]";
+}
+
+// Pedidos expedidos que ainda não têm nota neste ambiente.
+fn _a_faturar() -> string ={
+    map<string,string> com = {};
+    for (string id in keys(_notas)) {
+        Nota n = _nota(id);
+        if (n.ambiente == _ambiente() && n.status != "CANCELADA" && n.status != "INUTILIZADA") { com[to_string(n.pedido)] = "s"; }
+    }
+    string[] l = [];
+    for (pedidos::Pedido p in pedidos::todos_pedidos()) {
+        if ((p.status != "EXPEDIDO" && p.status != "PRONTO") || has(com, to_string(p.id))) { continue; }
+        l = concat(l, ["{\"id\":" + to_string(p.id) + ",\"cliente\":" + json_encode(p.cliente) + ",\"status\":" + json_encode(p.status)
+            + ",\"itens\":" + json_encode(pedidos::itens_texto(p.itens)) + "}"]);
+    }
+    return "[" + join(l, ",") + "]";
+}
+
+fn _regra_excluir(string id) -> k::Resposta ={
+    if (!has(_regras, id)) { return k::erro(404, "regra inexistente"); }
+    remove(_regras, id);
+    db::apagar(_dir, "regras", id);
+    return k::ok("{\"ok\":true}");
+}
+
+fn iniciar(string dir) -> bool ={
+    _dir = dir;
+    _emit = db::carregar(dir, "emitente");
+    _aliquotas = db::carregar(dir, "aliquotas");
+    // Período de teste, LC 214/2025, arts. 343 e 346: CBS 0,9% e IBS 0,1%.
+    if (!has(_aliquotas, "2026")) { _aliquotas["2026"] = json_encode(calc::Aliquotas { cbs: 9000, ibs_uf: 1000, ibs_mun: 0 }); }
+    _produtos = db::carregar(dir, "produtos");
+    _dest = db::carregar(dir, "destinatarios");
+    _regras = db::carregar(dir, "regras");
+    _notas = db::carregar(dir, "notas");
+    return true;
+}
+
+fn ao_evento(k::Evento e) -> bool ={
+    _colher();
+    return true;
+}
+
+fn rotear(k::Requisicao r) -> k::Resposta ={
+    _colher();
+    if (r.metodo == "GET") {
+        if (r.rota == "/config")        { return k::ok(_config_json()); }
+        if (r.rota == "/produtos")      { return k::ok(_valores(_produtos)); }
+        if (r.rota == "/destinatarios") { return k::ok(_mapa(_dest)); }
+        if (r.rota == "/regras")        { return k::ok(_valores(_regras)); }
+        if (r.rota == "/aliquotas")     { return k::ok(_mapa(_aliquotas)); }
+        if (r.rota == "/notas")         { return k::ok(_listar(r)); }
+        if (r.rota == "/a_faturar")     { return k::ok(_a_faturar()); }
+    }
+    if (r.metodo == "POST") {
+        if (contains(" /config /regras /regras/excluir /aliquotas /inutilizar ", " " + r.rota + " ") && !_perfil_fiscal(r)) {
+            return k::erro(403, "só admin ou fiscal");
+        }
+        if (r.rota == "/config")         { return _salvar_config(r); }
+        if (r.rota == "/produtos")       { return _salvar_produto(r); }
+        if (r.rota == "/destinatarios")  { return _salvar_destinatario(r); }
+        if (r.rota == "/regras")         { return _salvar_regra(r); }
+        if (r.rota == "/regras/excluir") { return _regra_excluir(k::param(r, "id")); }
+        if (r.rota == "/aliquotas")      { return _salvar_aliquotas(r); }
+        if (r.rota == "/inutilizar")     { return _inutilizar(r); }
+        if (r.rota == "/simular")        { return k::ok(_resumo(_preparar(form::ler(r.corpo), _serie(), 1, "00000000", ""))); }
+        if (r.rota == "/emitir")         { return _assinar_nota(r.corpo, r.usuario, ""); }
+        if (r.rota == "/sefaz") {
+            if (len(_cfg("uf")) == 0) { return k::erro(422, "configure o emitente"); }
+            string ce = _erro_certificado();
+            if (len(ce) > 0) { return k::erro(422, ce); }
+            if (!has(_bilhete, "status")) {
+                _situacao_sefaz = "consultando...";
+                _chamar("status", "status", _ambiente(), sefaz::situacao(_ambiente(), t::codigo_uf(_cfg("uf"))));
+            }
+            return k::json(202, "{\"ok\":true}");
+        }
+    }
+    // Daqui em diante, rotas de uma nota: ?id=
+    if (!contains(" /nota /xml /danfe /transmitir /consultar /cancelar /corrigir /refazer ", " " + r.rota + " ")) { return k::nao_encontrado(); }
+    string id = k::param(r, "id");
+    if (!has(_notas, id)) { return k::erro(404, "nota inexistente"); }
+    if (r.metodo == "GET") {
+        if (r.rota == "/nota") { return k::ok(_vista(id)); }
+        string qual = k::param(r, "evento");
+        string xml = db::ler(_dir, "xml", len(qual) > 0 ? id + "-" + qual : id);
+        if (len(xml) == 0) { return k::erro(404, "sem XML"); }
+        if (r.rota == "/xml")   { return k::Resposta { status: 200, tipo: "application/xml", corpo: xml }; }
+        if (r.rota == "/danfe") { return k::Resposta { status: 200, tipo: "text/html", corpo: danfe::html(xml, _nota(id).status) }; }
+        return k::nao_encontrado();
+    }
+    if (r.metodo != "POST") { return k::nao_encontrado(); }
+    if (has(_bilhete, id)) { return k::erro(409, "a nota " + id + " está em conversa com a SEFAZ; aguarde"); }
+    if (r.rota == "/transmitir") { return _transmitir(id); }
+    if (r.rota == "/cancelar")   { return _cancelar(id, r); }
+    if (r.rota == "/corrigir")   { return _corrigir(id, r); }
+    if (r.rota == "/consultar") {
+        Nota n = _nota(id);
+        if (len(n.chave) == 0) { return k::erro(409, "número inutilizado"); }
+        _consultar(n);
+        return k::json(202, _vista(id));
+    }
+    if (r.rota == "/refazer") {
+        Nota n = _nota(id);
+        if (n.status != "REJEITADA") { return k::erro(409, "só se refaz nota REJEITADA; esta está " + n.status); }
+        if (n.ambiente != _ambiente()) { return k::erro(409, "a nota é de outro ambiente"); }
+        return _assinar_nota(len(trim(r.corpo)) > 0 ? r.corpo : n.formulario, r.usuario, id);
+    }
+    return k::nao_encontrado();
+}
+
+// {"COD":{...}}: os valores já são JSON.
+fn _mapa(map<string,string> m) -> string ={
+    string[] l = [];
+    for (string c in sort(keys(m))) { l = concat(l, [json_encode(c) + ":" + m[c]]); }
+    return "{" + join(l, ",") + "}";
+}
+
+pub fn descritor() -> k::Modulo ={
+    return k::Modulo {
+        id: "nfe",
+        nome: "Nota Fiscal Eletrônica",
+        versao: "1.0.0",
+        contrato: 1,
+        prefixo: "/api/nfe",
+        depende: ["cadastros", "pedidos"],
+        assina: ["*"],
+        perfis_escrita: ["admin", "fiscal", "comercial"],
+        iniciar: iniciar,
+        rotear: rotear,
+        ao_evento: ao_evento
+    };
+}

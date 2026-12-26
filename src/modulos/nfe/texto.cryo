@@ -1,0 +1,269 @@
+// ============================================================
+//  texto.cryo — XML, números, datas e documentos da NF-e
+//
+//  O XML é montado já na forma canônica (C14N): sem espaço entre
+//  elementos, atributos na ordem, texto escapado como o canonizador
+//  escaparia. Assim o texto que se assina é o mesmo que se envia, sem
+//  precisar de um canonizador.
+//
+//  Dinheiro é int em centavos e alíquota é int em 0,0001%: a SEFAZ
+//  confere cada soma ao centavo, e number não soma centavo exato.
+// ============================================================
+
+// ── XML ───────────────────────────────────────────────────
+
+pub fn esc(string s) -> string ={
+    return replace(replace(replace(s, "&", "&amp;"), "<", "&lt;"), ">", "&gt;");
+}
+
+pub fn desesc(string s) -> string ={
+    string t = replace(replace(s, "&lt;", "<"), "&gt;", ">");
+    return replace(replace(replace(t, "&quot;", "\""), "&apos;", "'"), "&amp;", "&");
+}
+
+pub fn tag(string nome, string valor) -> string ={
+    return "<" + nome + ">" + esc(valor) + "</" + nome + ">";
+}
+
+// Campo opcional: vazio não vira elemento.
+pub fn opc(string nome, string valor) -> string ={
+    if (len(valor) == 0) { return ""; }
+    return tag(nome, valor);
+}
+
+const string LATIN = "ÀÁÂÃÄÅÆÇÈÉÊËÌÍÎÏÐÑÒÓÔÕÖ×ØÙÚÛÜÝÞßàáâãäåæçèéêëìíîïðñòóôõö÷øùúûüýþÿ¡¢£¥§©ª«¬®°±²³´µ¶·¹º»¼½¾¿";
+const string ASCII = " !\"#$%&'()*+,-./0123456789:;<=>?@ABCDEFGHIJKLMNOPQRSTUVWXYZ[\\]^_`abcdefghijklmnopqrstuvwxyz{|}~";
+
+// Texto que o leiaute aceita: uma linha, sem espaços sobrando, só
+// caracteres até ÿ, no máximo n posições.
+pub fn limpo(string s, int n) -> string ={
+    string t = replace(replace(replace(s, "\n", " "), "\r", " "), "\t", " ");
+    t = replace(replace(replace(t, "–", "-"), "—", "-"), "…", "...");
+    t = replace(replace(replace(replace(t, "“", "\""), "”", "\""), "‘", "'"), "’", "'");
+    string[] partes = [];
+    for (int i in 0..len(t)) {
+        string c = t[i..i + 1];
+        if (contains(ASCII, c) || contains(LATIN, c)) { partes = concat(partes, [c]); }
+    }
+    t = trim(join(partes, ""));
+    while (contains(t, "  ")) { t = replace(t, "  ", " "); }
+    if (len(t) > n) { t = trim(t[0..n]); }
+    return t;
+}
+
+// O elemento inteiro `<nome ...>...</nome>`, "" se não houver. Só acha
+// sem prefixo de namespace, como a SEFAZ responde.
+pub fn elemento(string xml, string nome) -> string ={
+    int de = 0;
+    while (de < len(xml)) {
+        string resto = xml[de..];
+        int i = find(resto, "<" + nome);
+        if (i < 0) { return ""; }
+        int depois = i + 1 + len(nome);
+        string c = "";
+        if (depois < len(resto)) { c = resto[depois..depois + 1]; }
+        if (c == ">" || c == " " || c == "\n" || c == "\r" || c == "\t") {
+            string fim = "</" + nome + ">";
+            string corpo = resto[i..];
+            int j = find(corpo, fim);
+            if (j < 0) { return ""; }
+            return corpo[0..j + len(fim)];
+        }
+        de = de + depois;
+    }
+    return "";
+}
+
+pub fn valor(string xml, string nome) -> string ={
+    string e = elemento(xml, nome);
+    if (len(e) == 0) { return ""; }
+    int a = find(e, ">");
+    return desesc(trim(e[a + 1..len(e) - len(nome) - 3]));
+}
+
+// O que vem depois de cada `marca` (sem o trecho antes da primeira).
+pub fn pedacos(string xml, string marca) -> string[] ={
+    string[] p = split(xml, marca);
+    return p[1..len(p)];
+}
+
+// ── números ───────────────────────────────────────────────
+
+pub fn digitos(string s) -> string ={
+    string t = "";
+    for (int i in 0..len(s)) {
+        string c = s[i..i + 1];
+        if (contains("0123456789", c)) { t = t + c; }
+    }
+    return t;
+}
+
+pub fn so_digitos(string s) -> bool ={
+    return len(s) > 0 && digitos(s) == s;
+}
+
+pub fn centavos(number v) -> int ={
+    // A folga desfaz o erro binário: 1.005 é 1.00499999999999989.
+    return to_int(floor(v * 100.0 + 0.500001));
+}
+
+// Décimos de milésimo de por cento: 18% = 180000.
+pub fn aliquota(number p) -> int ={
+    return to_int(round(p * 10000.0));
+}
+
+pub fn percentual(int base, int aliq) -> int ={
+    return (base * aliq + 500000) / 1000000;
+}
+
+fn _fixo(int v, int casas) -> string ={
+    string s = pad_start(to_string(abs(v)), casas + 1, "0");
+    string sinal = v < 0 ? "-" : "";
+    return sinal + s[0..len(s) - casas] + "." + s[len(s) - casas..];
+}
+
+pub fn reais(int centavos) -> string ={ return _fixo(centavos, 2); }
+pub fn pct4(int aliq) -> string ={ return _fixo(aliq, 4); }
+pub fn dec4(number v) -> string ={ return _fixo(to_int(round(v * 10000.0)), 4); }
+pub fn dec3(number v) -> string ={ return _fixo(to_int(round(v * 1000.0)), 3); }
+
+// 1234567.89 -> 1.234.567,89 (impressão)
+pub fn brl(string v) -> string ={
+    if (len(v) == 0) { return ""; }
+    string[] p = split(v, ".");
+    string t = p[0];
+    string saida = "";
+    while (len(t) > 3) {
+        saida = "." + t[len(t) - 3..] + saida;
+        t = t[0..len(t) - 3];
+    }
+    if (len(p) < 2) { return t + saida; }
+    return t + saida + "," + p[1];
+}
+
+// ── datas (a linguagem só tem now_ms: L-12) ───────────────
+
+pub struct Data { int ano; int mes; int dia; int hora; int minuto; int segundo; }
+
+// "-03:00" -> minutos
+pub fn fuso_min(string fuso) -> int ={
+    int h = parse_int(fuso[1..3]) ?? 3;
+    int m = parse_int(fuso[4..6]) ?? 0;
+    int t = h * 60 + m;
+    if (starts_with(fuso, "-")) { return 0 - t; }
+    return t;
+}
+
+// Calendário gregoriano a partir dos dias desde 1970 (H. Hinnant).
+pub fn data(int ms, string fuso) -> Data ={
+    int s = ms / 1000 + fuso_min(fuso) * 60;
+    int dias = s / 86400;
+    int resto = s - dias * 86400;
+    int z = dias + 719468;
+    int era = z / 146097;
+    int doe = z - era * 146097;
+    int yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365;
+    int doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    int mp = (5 * doy + 2) / 153;
+    int mes = mp < 10 ? mp + 3 : mp - 9;
+    int ano = yoe + era * 400;
+    if (mes <= 2) { ano = ano + 1; }
+    return Data { ano: ano, mes: mes, dia: doy - (153 * mp + 2) / 5 + 1,
+                  hora: resto / 3600, minuto: (resto / 60) % 60, segundo: resto % 60 };
+}
+
+pub fn dois(int n) -> string ={ return pad_start(to_string(n), 2, "0"); }
+
+pub fn data_iso(int ms, string fuso) -> string ={
+    Data d = data(ms, fuso);
+    return to_string(d.ano) + "-" + dois(d.mes) + "-" + dois(d.dia);
+}
+
+pub fn data_hora_iso(int ms, string fuso) -> string ={
+    Data d = data(ms, fuso);
+    return data_iso(ms, fuso) + "T" + dois(d.hora) + ":" + dois(d.minuto) + ":" + dois(d.segundo) + fuso;
+}
+
+// ── CNPJ, CPF e chave de acesso ───────────────────────────
+
+// Cada caractere vale o código ASCII menos 48, que é a posição nesta
+// lista: vale igual para o CNPJ só com números e para o alfanumérico.
+const string VALORES = "0123456789:;<=>?@ABCDEFGHIJKLMNOPQRSTUVWXYZ";
+
+// Módulo 11 com pesos de 2 a `maior`, da direita para a esquerda.
+fn _mod11(string s, int maior) -> int ={
+    int soma = 0;
+    int peso = 2;
+    int i = len(s) - 1;
+    while (i >= 0) {
+        soma = soma + find(VALORES, s[i..i + 1]) * peso;
+        peso = peso + 1;
+        if (peso > maior) { peso = 2; }
+        i = i - 1;
+    }
+    int r = soma % 11;
+    if (r < 2) { return 0; }
+    return 11 - r;
+}
+
+// Sem pontuação e em maiúsculas.
+pub fn documento(string s) -> string ={
+    string t = "";
+    string u = upper(s);
+    for (int i in 0..len(u)) {
+        string c = u[i..i + 1];
+        if (contains("0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ", c)) { t = t + c; }
+    }
+    return t;
+}
+
+pub fn cnpj_valido(string c) -> bool ={
+    if (len(c) != 14 || !so_digitos(c[12..]) || c == "00000000000000") { return false; }
+    int d1 = _mod11(c[0..12], 9);
+    int d2 = _mod11(c[0..12] + to_string(d1), 9);
+    return c[12..] == to_string(d1) + to_string(d2);
+}
+
+pub fn cpf_valido(string c) -> bool ={
+    if (len(c) != 11 || !so_digitos(c) || c == repeat(c[0..1], 11)) { return false; }
+    int d1 = _mod11(c[0..9], 11);
+    int d2 = _mod11(c[0..9] + to_string(d1), 11);
+    return c[9..] == to_string(d1) + to_string(d2);
+}
+
+pub fn chave(string cuf, int emissao, string fuso, string cnpj, int serie, int numero, string cnf) -> string ={
+    Data d = data(emissao, fuso);
+    string s = cuf + dois(d.ano % 100) + dois(d.mes) + cnpj + "55"
+        + pad_start(to_string(serie), 3, "0") + pad_start(to_string(numero), 9, "0") + "1" + cnf;
+    return s + to_string(_mod11(s, 9));
+}
+
+pub fn chave_valida(string c) -> bool ={
+    return len(c) == 44 && to_string(_mod11(c[0..43], 9)) == c[43..];
+}
+
+// Oito dígitos ao acaso; diferente do número da nota, como a SEFAZ exige.
+pub fn codigo_numerico(int numero) -> string ={
+    string t = "";
+    while (len(t) < 8) { t = t + digitos(random_token(16)); }
+    t = t[0..8];
+    if ((parse_int(t) ?? 0) == numero || t == repeat(t[0..1], 8)) { return codigo_numerico(numero); }
+    return t;
+}
+
+// ── unidades da federação ─────────────────────────────────
+
+const string UFS = "RO11 AC12 AM13 RR14 PA15 AP16 TO17 MA21 PI22 CE23 RN24 PB25 PE26 AL27 SE28 BA29 MG31 ES32 RJ33 SP35 PR41 SC42 RS43 MS50 MT51 GO52 DF53";
+
+pub fn codigo_uf(string uf) -> string ={
+    if (len(uf) != 2) { return ""; }
+    int i = find(UFS, uf);
+    if (i < 0) { return ""; }
+    return UFS[i + 2..i + 4];
+}
+
+pub fn fuso_da_uf(string uf) -> string ={
+    if (uf == "AC") { return "-05:00"; }
+    if (contains("AM RR RO MT MS", uf)) { return "-04:00"; }
+    return "-03:00";
+}

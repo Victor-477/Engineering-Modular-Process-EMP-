@@ -1,0 +1,188 @@
+// ============================================================
+//  calculo.cryo — impostos de um item e totais da nota
+//
+//  Nenhuma alíquota ou CST mora aqui: tudo vem da Regra que o contador
+//  cadastra. Aqui ficam só as contas, em centavos inteiros.
+//
+//  Bases:
+//    ICMS    produto + frete + outras - desconto (+ IPI se consumidor final)
+//    IPI     produto + frete + outras - desconto
+//    PIS/COFINS  a mesma do IPI, menos o ICMS próprio (STF, tema 69)
+//    IBS/CBS a mesma do IPI, menos ICMS, PIS e COFINS (LC 214/2025, art. 12)
+// ============================================================
+
+import "texto.cryo" as t;
+
+// O que tributar e como, por operação, UF de destino e NCM. A mais
+// específica vence (ver nfe.cryo).
+pub struct Regra {
+    string id;
+    string operacao;        // nome da natureza: "VENDA"
+    string uf;              // "SP" ou "*"
+    string ncm;             // prefixo de NCM ou "*"
+    string cfop;
+    string icms_cst;        // CST (2) ou, no Simples, CSOSN (3)
+    int icms_aliq;          // alíquotas em 0,0001%
+    int icms_reducao;
+    int st_mva;
+    int st_aliq;
+    int sn_credito;
+    string ipi_cst;         // "" = sem grupo de IPI
+    int ipi_aliq;
+    string ipi_enq;
+    string pis_cst;
+    int pis_aliq;
+    string cofins_cst;
+    int cofins_aliq;
+    string ibs_cst;
+    string ibs_classe;      // cClassTrib
+    int ibs_reducao;
+    int cbs_reducao;
+}
+
+pub struct Aliquotas { int cbs; int ibs_uf; int ibs_mun; }
+
+pub struct Item {
+    string produto;
+    string descricao;
+    string ncm;
+    string cest;
+    string origem;
+    string ean;
+    string unidade;
+    number quantidade;
+    number preco;
+    int valor;
+    int frete;
+    int desconto;
+    int outras;
+}
+
+pub struct Imposto {
+    int bc_icms; int icms;
+    int bc_st; int st;
+    int credito_sn;
+    int bc_ipi; int ipi;
+    int bc_pis; int pis; int cofins;
+    int bc_ibs; int aliq_uf; int aliq_mun; int aliq_cbs;
+    int ibs_uf; int ibs_mun; int cbs;
+}
+
+pub struct Totais {
+    int bc_icms; int icms; int bc_st; int st; int produtos; int frete; int desconto; int outras;
+    int ipi; int pis; int cofins; int bc_ibs; int ibs_uf; int ibs_mun; int cbs; int nota;
+}
+
+pub fn icms_aceito(string cst) -> bool ={
+    return contains(" 00 10 20 40 41 50 60 101 102 103 300 400 500 ", " " + cst + " ");
+}
+
+pub fn ibs_aceito(string cst) -> bool ={
+    return contains(" 000 200 400 410 ", " " + cst + " ");
+}
+
+pub fn ibs_tributado(string cst) -> bool ={
+    return cst == "000" || cst == "200";
+}
+
+fn _tributa_ipi(string cst) -> bool ={
+    return contains(" 00 49 50 99 ", " " + cst + " ");
+}
+
+fn _tributa_pis(string cst) -> bool ={
+    return cst == "01" || cst == "02";
+}
+
+pub fn imposto(Item i, Regra r, Aliquotas a, bool consumidor_final) -> Imposto ={
+    int liquido = i.valor + i.frete + i.outras - i.desconto;
+    int bc_ipi = 0;
+    int ipi = 0;
+    if (_tributa_ipi(r.ipi_cst)) {
+        bc_ipi = liquido;
+        ipi = t::percentual(bc_ipi, r.ipi_aliq);
+    }
+    int bc_icms = 0;
+    int icms = 0;
+    if (r.icms_cst == "00" || r.icms_cst == "10" || r.icms_cst == "20") {
+        bc_icms = liquido;
+        if (consumidor_final) { bc_icms = bc_icms + ipi; }
+        if (r.icms_cst == "20") { bc_icms = bc_icms - t::percentual(bc_icms, r.icms_reducao); }
+        icms = t::percentual(bc_icms, r.icms_aliq);
+    }
+    int bc_st = 0;
+    int st = 0;
+    if (r.icms_cst == "10") {
+        int base = liquido + ipi;
+        bc_st = base + t::percentual(base, r.st_mva);
+        st = max(0, t::percentual(bc_st, r.st_aliq) - icms);
+    }
+    int credito = 0;
+    if (r.icms_cst == "101") { credito = t::percentual(liquido, r.sn_credito); }
+    int bc_pis = 0;
+    int pis = 0;
+    int cofins = 0;
+    if (_tributa_pis(r.pis_cst) || _tributa_pis(r.cofins_cst)) { bc_pis = liquido - icms; }
+    if (_tributa_pis(r.pis_cst)) { pis = t::percentual(bc_pis, r.pis_aliq); }
+    if (_tributa_pis(r.cofins_cst)) { cofins = t::percentual(bc_pis, r.cofins_aliq); }
+    int bc_ibs = 0;
+    int auf = 0;
+    int amun = 0;
+    int acbs = 0;
+    if (ibs_tributado(r.ibs_cst)) {
+        bc_ibs = liquido - icms - pis - cofins;
+        auf = a.ibs_uf - t::percentual(a.ibs_uf, r.ibs_reducao);
+        amun = a.ibs_mun - t::percentual(a.ibs_mun, r.ibs_reducao);
+        acbs = a.cbs - t::percentual(a.cbs, r.cbs_reducao);
+    }
+    return Imposto {
+        bc_icms: bc_icms, icms: icms, bc_st: bc_st, st: st, credito_sn: credito,
+        bc_ipi: bc_ipi, ipi: ipi, bc_pis: bc_pis, pis: pis, cofins: cofins,
+        bc_ibs: bc_ibs, aliq_uf: auf, aliq_mun: amun, aliq_cbs: acbs,
+        ibs_uf: t::percentual(bc_ibs, auf), ibs_mun: t::percentual(bc_ibs, amun), cbs: t::percentual(bc_ibs, acbs)
+    };
+}
+
+pub fn totais(Item[] itens, Imposto[] imp) -> Totais ={
+    int bc = 0; int icms = 0; int bcst = 0; int st = 0; int prod = 0; int frete = 0; int desc = 0; int outras = 0;
+    int ipi = 0; int pis = 0; int cofins = 0; int bcibs = 0; int uf = 0; int mun = 0; int cbs = 0;
+    for (int n in 0..len(itens)) {
+        Item i = itens[n];
+        Imposto x = imp[n];
+        prod = prod + i.valor; frete = frete + i.frete; desc = desc + i.desconto; outras = outras + i.outras;
+        bc = bc + x.bc_icms; icms = icms + x.icms; bcst = bcst + x.bc_st; st = st + x.st;
+        ipi = ipi + x.ipi; pis = pis + x.pis; cofins = cofins + x.cofins;
+        bcibs = bcibs + x.bc_ibs; uf = uf + x.ibs_uf; mun = mun + x.ibs_mun; cbs = cbs + x.cbs;
+    }
+    return Totais {
+        bc_icms: bc, icms: icms, bc_st: bcst, st: st, produtos: prod, frete: frete, desconto: desc, outras: outras,
+        ipi: ipi, pis: pis, cofins: cofins, bc_ibs: bcibs, ibs_uf: uf, ibs_mun: mun, cbs: cbs,
+        nota: prod - desc + st + frete + outras + ipi
+    };
+}
+
+// Reparte um valor pelos itens na proporção do valor de cada um; a
+// sobra do arredondamento fica no último, para a soma bater.
+pub fn ratear(int total, int[] pesos) -> int[] ={
+    int soma = 0;
+    for (int p in pesos) { soma = soma + p; }
+    int[] partes = [];
+    int dado = 0;
+    int visto = 0;
+    for (int p in pesos) {
+        visto = visto + p;
+        // Pelo acumulado: nenhuma parte fica negativa.
+        int ate = soma == 0 ? total : to_int(round(to_number(total) * to_number(visto) / to_number(soma)));
+        partes = concat(partes, [ate - dado]);
+        dado = ate;
+    }
+    return partes;
+}
+
+// Parcelas iguais; os centavos que sobram ficam na última.
+pub fn parcelas(int total, int n) -> int[] ={
+    int[] v = [];
+    for (int i in 1..n + 1) {
+        v = concat(v, [i < n ? total / n : total - total / n * (n - 1)]);
+    }
+    return v;
+}

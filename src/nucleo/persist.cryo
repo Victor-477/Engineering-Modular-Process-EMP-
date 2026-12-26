@@ -139,6 +139,14 @@ pub fn carregar(string dir, string colecao) -> map<string,string> ={
     return dados;
 }
 
+// Um registro só, direto do banco: para coleções grandes demais para
+// ficar em memória. "" quando não existe.
+pub fn ler(string dir, string colecao, string chave) -> string ={
+    map<string,string>[] l = db_query(_banco(), "SELECT valor FROM registros WHERE modulo=? AND colecao=? AND chave=?", [_modulo(dir), colecao, chave]);
+    if (len(l) == 0) { return ""; }
+    return l[0]["valor"];
+}
+
 pub fn gravar(string dir, string colecao, string chave, string valor) -> bool ={
     _registrar(dir, colecao);
     _escrever("INSERT INTO registros VALUES(?,?,?,?) ON CONFLICT DO UPDATE SET valor=excluded.valor",

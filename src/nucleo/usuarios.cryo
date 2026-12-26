@@ -30,7 +30,7 @@ import "persist.cryo"  as db;
 import "form.cryo"     as form;
 
 string[] PERFIS = ["admin", "pcp", "operador", "almoxarife", "manutencao",
-                   "qualidade", "comercial", "diretoria", "consulta"];
+                   "qualidade", "comercial", "fiscal", "diretoria", "consulta"];
 
 const int ITERACOES = 600000;       // ~0,1 s por login
 const int SENHA_MIN = 8;

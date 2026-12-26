@@ -6,3 +6,4 @@ build/
 # dados de execução local
 dados/
 pyro_tmp_post_*
+__pycache__/

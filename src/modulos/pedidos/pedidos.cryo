@@ -266,6 +266,10 @@ fn _gravar_op(OpPedido o) -> bool ={
     return db::gravar(_dir, "ops", to_string(o.op), _ops[to_string(o.op)]);
 }
 
+pub fn cliente_existe(string codigo) -> bool ={
+    return has(_clientes, codigo);
+}
+
 fn _nome_cliente(string codigo) -> string ={
     if (!has(_clientes, codigo)) { return ""; }
     Cliente c = json_decode(_clientes[codigo]) as Cliente;
