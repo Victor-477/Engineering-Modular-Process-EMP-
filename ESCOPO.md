@@ -159,13 +159,13 @@ do plugin (`nucleo/plugins.cryo`).
 4. O registro acha o módulo pelo prefixo, confere se está **ativo** (503 se não) e,
    para métodos de escrita, se o perfil está em `perfis_escrita` (403 se não).
 5. O módulo recebe uma `k::Requisicao` com `rota` **relativa ao prefixo**.
-6. O núcleo responde, grava a trilha de auditoria (escritas bem-sucedidas) e
-   **só então** drena a fila de eventos.
+6. O núcleo grava a trilha de auditoria (escritas bem-sucedidas), drena a fila de
+   eventos, confirma a transação e **só então** responde.
 
 ### 3.4 Barramento de eventos
 
 - `ev::publicar(tipo, origem, dados)` apenas **enfileira**.
-- Após cada resposta, `registro::drenar_eventos(1000)` entrega cada evento a todo
+- Antes de cada resposta, `registro::drenar_eventos(1000)` entrega cada evento a todo
   módulo ativo cuja assinatura casa (`"op.liberada"`, `"op.*"` ou `"*"`), exceto à origem.
 - Eventos publicados durante a entrega vão para o fim da fila; o limite de 1000
   entregas por ciclo corta laços infinitos entre módulos.
@@ -244,7 +244,7 @@ Engineering-Modular-Process-EMP-/
 │   │   ├── eventos.cryo       fila de eventos e casamento de assinaturas
 │   │   ├── seguranca.cryo     quem é: sessão ou token de integração (RBAC)
 │   │   ├── usuarios.cryo      contas, senhas (PBKDF2) e sessões
-│   │   ├── persist.cryo       coleções JSON com gravação atômica
+│   │   ├── persist.cryo       coleções no SQLite, transação e importação do JSON antigo
 │   │   ├── form.cryo          leitura segura de form-urlencoded e números
 │   │   ├── plugins.cryo       descoberta de plugins, proxy HTTP, disjuntor
 │   │   └── painel.cryo        painel web gerado em Cryo
