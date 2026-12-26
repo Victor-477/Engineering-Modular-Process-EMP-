@@ -469,7 +469,7 @@ fn ao_evento(k::Evento e) -> bool ={
         if (_config["auto_arquivamento"] == "true") {
             int dias = parse_int(_config["dias_retencao"]) ?? 30;
             if (dias == 0) {
-                map<string,string> d = form::ler(e.corpo);
+                map<string,string> d = form::ler(e.dados);
                 int op_id = form::inteiro(d, "op", 0);
                 if (op_id > 0) {
                     arquivar_op(op_id, "AUTO_CONCLUSAO", "sistema");

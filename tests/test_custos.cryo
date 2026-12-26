@@ -23,7 +23,6 @@ fn _req(string metodo, string rota, string corpo) -> k::Requisicao ={
     }
     return k::Requisicao {
         metodo: metodo,
-        caminho: "/api/custos" + r,
         rota: r,
         query: q,
         corpo: corpo,
@@ -158,20 +157,17 @@ test fn custo_real_com_desvio_favoravel() ={
 
     int op_id = producao::criar_op("MOTOR", 10.0, "PRENSA", "");
     _rotear(producao::descritor().rotear, k::Requisicao {
-        metodo: "POST", caminho: "/api/producao/liberar?id=" + to_string(op_id),
-        rota: "/liberar", query: "id=" + to_string(op_id), corpo: "", usuario: "admin", perfil: "admin"
+        metodo: "POST", rota: "/liberar", query: "id=" + to_string(op_id), corpo: "", usuario: "admin", perfil: "admin"
     });
 
     // Aponta etapa 1 (10 boas)
     _rotear(producao::descritor().rotear, k::Requisicao {
-        metodo: "POST", caminho: "/api/producao/apontar?id=" + to_string(op_id),
-        rota: "/apontar", query: "id=" + to_string(op_id),
+        metodo: "POST", rota: "/apontar", query: "id=" + to_string(op_id),
         corpo: "boa=10&refugo=0", usuario: "admin", perfil: "admin"
     });
     // Aponta etapa 2 (10 boas) -> conclui OP
     _rotear(producao::descritor().rotear, k::Requisicao {
-        metodo: "POST", caminho: "/api/producao/apontar?id=" + to_string(op_id),
-        rota: "/apontar", query: "id=" + to_string(op_id),
+        metodo: "POST", rota: "/apontar", query: "id=" + to_string(op_id),
         corpo: "boa=10&refugo=0", usuario: "admin", perfil: "admin"
     });
 
@@ -194,20 +190,17 @@ test fn custo_real_com_refugo_desfavoravel() ={
 
     int op_id = producao::criar_op("MOTOR", 10.0, "PRENSA", "");
     _rotear(producao::descritor().rotear, k::Requisicao {
-        metodo: "POST", caminho: "/api/producao/liberar?id=" + to_string(op_id),
-        rota: "/liberar", query: "id=" + to_string(op_id), corpo: "", usuario: "admin", perfil: "admin"
+        metodo: "POST", rota: "/liberar", query: "id=" + to_string(op_id), corpo: "", usuario: "admin", perfil: "admin"
     });
 
     // Etapa 1: 8 boas, 2 refugo
     _rotear(producao::descritor().rotear, k::Requisicao {
-        metodo: "POST", caminho: "/api/producao/apontar?id=" + to_string(op_id),
-        rota: "/apontar", query: "id=" + to_string(op_id),
+        metodo: "POST", rota: "/apontar", query: "id=" + to_string(op_id),
         corpo: "boa=8&refugo=2", usuario: "admin", perfil: "admin"
     });
     // Etapa 2: 8 boas, 0 refugo -> conclui OP
     _rotear(producao::descritor().rotear, k::Requisicao {
-        metodo: "POST", caminho: "/api/producao/apontar?id=" + to_string(op_id),
-        rota: "/apontar", query: "id=" + to_string(op_id),
+        metodo: "POST", rota: "/apontar", query: "id=" + to_string(op_id),
         corpo: "boa=8&refugo=0", usuario: "admin", perfil: "admin"
     });
 

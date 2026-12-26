@@ -25,7 +25,6 @@ fn _req(string metodo, string rota, string corpo) -> k::Requisicao ={
     }
     return k::Requisicao {
         metodo: metodo,
-        caminho: "/api/relatorios" + r,
         rota: r,
         query: q,
         corpo: corpo,

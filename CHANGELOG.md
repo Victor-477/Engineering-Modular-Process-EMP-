@@ -2,6 +2,19 @@
 
 ## Não lançado
 
+### Corrigido — problemas achados pela checagem de tipos do compilador
+- **Quatro módulos ignoravam os eventos.** Manutenção, Turnos, Custos e
+  Arquivamento liam `e.corpo`, campo que `k::Evento` não tem (é `dados`): o
+  desgaste das preventivas, as métricas de operador, o fechamento automático de
+  custo e o arquivamento imediato nunca aconteciam em produção. Os testes não
+  viam porque montavam o evento com o mesmo campo errado.
+- **Última etapa contaria em dobro** em Manutenção e Turnos: a Produção publica
+  `etapa_apontada` e `producao.apontada` para as mesmas peças. O segundo só vale
+  quando vem de outra origem (Coleta). Teste em `test_manutencao`.
+- **Relatórios: custo total e desvio sempre vazios** no painel executivo — os
+  nomes não existiam em `custos::ResumoCustos`. A taxa de desvio agora é
+  calculada sobre o custo padrão.
+
 ### Corrigido — problemas achados na verificação dos `.exe` empacotados
 - **Auditoria perdia linhas ao parar o serviço.** Até 20 linhas ficavam só na
   memória e a linguagem não avisa o desligamento (L-08). Agora cada linha vai

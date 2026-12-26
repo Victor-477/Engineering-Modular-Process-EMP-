@@ -464,7 +464,7 @@ fn iniciar(string dir) -> bool ={
 
 fn ao_evento(k::Evento e) -> bool ={
     if (e.tipo == "op.concluida") {
-        map<string,string> p = form::ler(e.corpo);
+        map<string,string> p = form::ler(e.dados);
         int op_id = form::inteiro(p, "op", 0);
         if (op_id > 0) {
             // Auto analisa custo e armazena fechamento preliminar

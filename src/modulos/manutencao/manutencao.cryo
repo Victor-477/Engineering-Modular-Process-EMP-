@@ -201,7 +201,7 @@ fn _processar_desgaste(string posto, number ciclos, number horas) ={
 
 fn ao_evento(k::Evento e) -> bool ={
     if (e.tipo == "producao.etapa_apontada") {
-        map<string,string> f = form::ler(e.corpo);
+        map<string,string> f = form::ler(e.dados);
         string posto = upper(form::campo(f, "posto"));
         number d_boas = form::numero(f, "delta_boas", 0.0);
         number d_ref = form::numero(f, "delta_refugo", 0.0);
@@ -214,8 +214,11 @@ fn ao_evento(k::Evento e) -> bool ={
         number horas = (ciclos * t_min) / 60.0;
         _processar_desgaste(posto, ciclos, horas);
     }
-    if (e.tipo == "producao.apontada") {
-        map<string,string> f = form::ler(e.corpo);
+    // A Produção publica este evento junto com o `etapa_apontada` da última
+    // etapa, que já contou as mesmas peças. Só vale quando vem de outra origem
+    // (o pulso de CLP da Coleta).
+    if (e.tipo == "producao.apontada" && e.origem != "producao") {
+        map<string,string> f = form::ler(e.dados);
         string posto = upper(form::campo(f, "posto"));
         number boa = form::numero(f, "boa", 0.0);
         number ref = form::numero(f, "refugo", 0.0);

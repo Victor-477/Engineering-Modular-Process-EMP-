@@ -180,6 +180,10 @@ pub fn calcular_kpis() -> KpisExecutivos ={
     }
 
     custos::ResumoCustos rc = custos::resumo_custos();
+    number taxa_desvio = 0.0;
+    if (rc.total_padrao > 0.0) {
+        taxa_desvio = _r2((rc.total_desvio * 100.0) / rc.total_padrao);
+    }
 
     string alerta = "";
     if (otif_pct < 85.0 && total_peds > 0) {
@@ -205,9 +209,9 @@ pub fn calcular_kpis() -> KpisExecutivos ={
         pecas_boas_total: boas_total,
         pecas_refugo_total: refugo_total,
         taxa_refugo_global_pct: taxa_refugo,
-        custo_producao_total: rc.custo_total_real,
-        desvio_custo_total: rc.desvio_total,
-        taxa_desvio_pct: rc.desvio_pct,
+        custo_producao_total: rc.total_real,
+        desvio_custo_total: rc.total_desvio,
+        taxa_desvio_pct: taxa_desvio,
         operadores_cadastrados: len(keys(map_operadores)),
         postos_cadastrados: len(postos),
         turno_ativo: turno_ativo,

@@ -26,7 +26,6 @@ fn _req(string metodo, string rota, string corpo, string perfil) -> k::Requisica
     }
     return k::Requisicao {
         metodo: metodo,
-        caminho: "/api/arquivamento" + r,
         rota: r,
         query: q,
         corpo: corpo,
@@ -79,16 +78,14 @@ test fn arquivamento_individual_de_op_concluida_e_bloqueio_de_ativa() ={
 
     // Libera a OP
     k::Requisicao req_lib = k::Requisicao {
-        metodo: "POST", caminho: "/api/producao/liberar?id=" + to_string(op_id),
-        rota: "/liberar", query: "id=" + to_string(op_id), corpo: "",
+        metodo: "POST", rota: "/liberar", query: "id=" + to_string(op_id), corpo: "",
         usuario: "admin", perfil: "admin"
     };
     _rotear(producao::descritor().rotear, req_lib);
 
     // Aponta produção total (10 boas) -> vai para CONCLUIDA
     k::Requisicao req_apt = k::Requisicao {
-        metodo: "POST", caminho: "/api/producao/apontar?id=" + to_string(op_id),
-        rota: "/apontar", query: "id=" + to_string(op_id), corpo: "boa=10&refugo=0&operador=carlos",
+        metodo: "POST", rota: "/apontar", query: "id=" + to_string(op_id), corpo: "boa=10&refugo=0&operador=carlos",
         usuario: "admin", perfil: "admin"
     };
     _rotear(producao::descritor().rotear, req_apt);
@@ -123,15 +120,13 @@ test fn consulta_historica_e_etapas_arquivadas() ={
 
     int op_id = producao::criar_op("PROD-A", 5.0, "MONTAGEM", "PED-202");
     k::Requisicao req_lib = k::Requisicao {
-        metodo: "POST", caminho: "/api/producao/liberar?id=" + to_string(op_id),
-        rota: "/liberar", query: "id=" + to_string(op_id), corpo: "",
+        metodo: "POST", rota: "/liberar", query: "id=" + to_string(op_id), corpo: "",
         usuario: "admin", perfil: "admin"
     };
     _rotear(producao::descritor().rotear, req_lib);
 
     k::Requisicao req_apt = k::Requisicao {
-        metodo: "POST", caminho: "/api/producao/apontar?id=" + to_string(op_id),
-        rota: "/apontar", query: "id=" + to_string(op_id), corpo: "boa=5&refugo=0&operador=marcos",
+        metodo: "POST", rota: "/apontar", query: "id=" + to_string(op_id), corpo: "boa=5&refugo=0&operador=marcos",
         usuario: "admin", perfil: "admin"
     };
     _rotear(producao::descritor().rotear, req_apt);
@@ -163,14 +158,12 @@ test fn arquivamento_em_lote_por_politica_de_retencao() ={
     // Cria OP 2 e conclui
     int op2 = producao::criar_op("PROD-A", 8.0, "USINAGEM", "");
     k::Requisicao req_lib2 = k::Requisicao {
-        metodo: "POST", caminho: "/api/producao/liberar?id=" + to_string(op2),
-        rota: "/liberar", query: "id=" + to_string(op2), corpo: "",
+        metodo: "POST", rota: "/liberar", query: "id=" + to_string(op2), corpo: "",
         usuario: "admin", perfil: "admin"
     };
     _rotear(producao::descritor().rotear, req_lib2);
     k::Requisicao req_apt2 = k::Requisicao {
-        metodo: "POST", caminho: "/api/producao/apontar?id=" + to_string(op2),
-        rota: "/apontar", query: "id=" + to_string(op2), corpo: "boa=8&refugo=0",
+        metodo: "POST", rota: "/apontar", query: "id=" + to_string(op2), corpo: "boa=8&refugo=0",
         usuario: "admin", perfil: "admin"
     };
     _rotear(producao::descritor().rotear, req_apt2);
@@ -178,8 +171,7 @@ test fn arquivamento_em_lote_por_politica_de_retencao() ={
     // Cria OP 3 e cancela
     int op3 = producao::criar_op("PROD-B", 4.0, "MONTAGEM", "");
     k::Requisicao req_canc3 = k::Requisicao {
-        metodo: "POST", caminho: "/api/producao/cancelar?id=" + to_string(op3),
-        rota: "/cancelar", query: "id=" + to_string(op3), corpo: "",
+        metodo: "POST", rota: "/cancelar", query: "id=" + to_string(op3), corpo: "",
         usuario: "admin", perfil: "admin"
     };
     _rotear(producao::descritor().rotear, req_canc3);
@@ -206,15 +198,13 @@ test fn desarquivamento_e_restauracao_de_op() ={
 
     int op_id = producao::criar_op("PROD-A", 12.0, "USINAGEM", "PED-303");
     k::Requisicao req_lib = k::Requisicao {
-        metodo: "POST", caminho: "/api/producao/liberar?id=" + to_string(op_id),
-        rota: "/liberar", query: "id=" + to_string(op_id), corpo: "",
+        metodo: "POST", rota: "/liberar", query: "id=" + to_string(op_id), corpo: "",
         usuario: "admin", perfil: "admin"
     };
     _rotear(producao::descritor().rotear, req_lib);
 
     k::Requisicao req_apt = k::Requisicao {
-        metodo: "POST", caminho: "/api/producao/apontar?id=" + to_string(op_id),
-        rota: "/apontar", query: "id=" + to_string(op_id), corpo: "boa=12&refugo=0",
+        metodo: "POST", rota: "/apontar", query: "id=" + to_string(op_id), corpo: "boa=12&refugo=0",
         usuario: "admin", perfil: "admin"
     };
     _rotear(producao::descritor().rotear, req_apt);
@@ -265,14 +255,12 @@ test fn politicas_de_retencao_e_estatisticas_gerenciais() ={
     // Cria e conclui OP
     int op_id = producao::criar_op("PROD-B", 20.0, "MONTAGEM", "PED-404");
     k::Requisicao req_lib = k::Requisicao {
-        metodo: "POST", caminho: "/api/producao/liberar?id=" + to_string(op_id),
-        rota: "/liberar", query: "id=" + to_string(op_id), corpo: "",
+        metodo: "POST", rota: "/liberar", query: "id=" + to_string(op_id), corpo: "",
         usuario: "admin", perfil: "admin"
     };
     _rotear(producao::descritor().rotear, req_lib);
     k::Requisicao req_apt = k::Requisicao {
-        metodo: "POST", caminho: "/api/producao/apontar?id=" + to_string(op_id),
-        rota: "/apontar", query: "id=" + to_string(op_id), corpo: "boa=20&refugo=0",
+        metodo: "POST", rota: "/apontar", query: "id=" + to_string(op_id), corpo: "boa=20&refugo=0",
         usuario: "admin", perfil: "admin"
     };
     _rotear(producao::descritor().rotear, req_apt);

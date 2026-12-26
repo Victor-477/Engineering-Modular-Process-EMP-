@@ -22,7 +22,6 @@ fn _req(string metodo, string rota, string corpo) -> k::Requisicao ={
     }
     return k::Requisicao {
         metodo: metodo,
-        caminho: "/api/turnos" + r,
         rota: r,
         query: q,
         corpo: corpo,
@@ -119,7 +118,7 @@ test fn acumulo_de_metricas_por_apontamento() ={
     // Simula evento producao.etapa_apontada: OP-01 produziu 50 boas e 2 refugo (tempo 3 min)
     _evento(turnos::descritor().ao_evento, k::Evento {
         id: 1, tipo: "producao.etapa_apontada", origem: "producao",
-        corpo: "operador=OP-01&posto=PRENSA&delta_boas=50&delta_refugo=2&tempo_min=3.0", criado_em: now_ms()
+        dados: "operador=OP-01&posto=PRENSA&delta_boas=50&delta_refugo=2&tempo_min=3.0", ts: now_ms()
     });
 
     // Consulta métricas do operador
@@ -140,13 +139,13 @@ test fn eficiencia_e_taxa_de_qualidade_do_operador() ={
     // Primeiro apontamento: 48 boas e 2 refugo
     _evento(turnos::descritor().ao_evento, k::Evento {
         id: 1, tipo: "producao.etapa_apontada", origem: "producao",
-        corpo: "operador=OP-01&posto=PRENSA&delta_boas=48&delta_refugo=2&tempo_min=3.0", criado_em: now_ms()
+        dados: "operador=OP-01&posto=PRENSA&delta_boas=48&delta_refugo=2&tempo_min=3.0", ts: now_ms()
     });
 
     // Segundo apontamento: 50 boas e 0 refugo
     _evento(turnos::descritor().ao_evento, k::Evento {
         id: 2, tipo: "producao.etapa_apontada", origem: "producao",
-        corpo: "operador=OP-01&posto=PRENSA&delta_boas=50&delta_refugo=0&tempo_min=3.0", criado_em: now_ms()
+        dados: "operador=OP-01&posto=PRENSA&delta_boas=50&delta_refugo=0&tempo_min=3.0", ts: now_ms()
     });
 
     k::Resposta r = _rotear(turnos::descritor().rotear, _req("GET", "/operador?matricula=OP-01", ""));
@@ -174,7 +173,7 @@ test fn comparativo_entre_turnos_no_painel() ={
     // Aponta produção para OP-02 (Turno 2)
     _evento(turnos::descritor().ao_evento, k::Evento {
         id: 1, tipo: "producao.etapa_apontada", origem: "producao",
-        corpo: "operador=OP-02&posto=SOLDA&delta_boas=80&delta_refugo=4&tempo_min=2.0", criado_em: now_ms()
+        dados: "operador=OP-02&posto=SOLDA&delta_boas=80&delta_refugo=4&tempo_min=2.0", ts: now_ms()
     });
 
     // Consulta painel geral

@@ -22,7 +22,6 @@ fn _req(string metodo, string rota, string corpo) -> k::Requisicao ={
     }
     return k::Requisicao {
         metodo: metodo,
-        caminho: "/api/manutencao" + r,
         rota: r,
         query: q,
         corpo: corpo,
@@ -107,13 +106,40 @@ test fn desgaste_por_ciclos_e_alerta() ={
     // Simula apontamento de 86 ciclos (86 >= 85% de 100 -> ALERTA)
     _evento(manutencao::descritor().ao_evento, k::Evento {
         id: 1, tipo: "producao.etapa_apontada", origem: "producao",
-        corpo: "posto=PRENSA&delta_boas=85&delta_refugo=1&tempo_min=2.0", criado_em: now_ms()
+        dados: "posto=PRENSA&delta_boas=85&delta_refugo=1&tempo_min=2.0", ts: now_ms()
     });
 
     k::Resposta r = _rotear(manutencao::descritor().rotear, _req("GET", "/preventivas?posto=PRENSA", ""));
     assert(r.status == 200, "consultar preventivas prensa");
     assert(contains(r.corpo, "\"acumulado_atual\":86"), "acumulado 86");
     assert(contains(r.corpo, "\"status\":\"ALERTA\""), "status ALERTA");
+}
+
+test fn ultima_etapa_nao_conta_o_desgaste_em_dobro() ={
+    string dir = _preparar("dobro");
+
+    _rotear(manutencao::descritor().rotear,
+        _req("POST", "/preventivas", "posto=PRENSA&titulo=Lubrificacao&tipo_gatilho=CICLOS&limite_gatilho=100"));
+
+    // A última etapa de uma OP publica os dois eventos para as mesmas 40 peças
+    _evento(manutencao::descritor().ao_evento, k::Evento {
+        id: 1, tipo: "producao.etapa_apontada", origem: "producao",
+        dados: "posto=PRENSA&delta_boas=40&delta_refugo=0&tempo_min=1.0", ts: now_ms()
+    });
+    _evento(manutencao::descritor().ao_evento, k::Evento {
+        id: 2, tipo: "producao.apontada", origem: "producao",
+        dados: "op=1&posto=PRENSA&boa=40&refugo=0", ts: now_ms()
+    });
+    k::Resposta r = _rotear(manutencao::descritor().rotear, _req("GET", "/preventivas?posto=PRENSA", ""));
+    assert(contains(r.corpo, "\"acumulado_atual\":40"), "40 ciclos, nao 80: " + r.corpo);
+
+    // O pulso de CLP só publica `producao.apontada`, e conta
+    _evento(manutencao::descritor().ao_evento, k::Evento {
+        id: 3, tipo: "producao.apontada", origem: "coleta",
+        dados: "op=1&posto=PRENSA&boa=5&refugo=0", ts: now_ms()
+    });
+    k::Resposta r2 = _rotear(manutencao::descritor().rotear, _req("GET", "/preventivas?posto=PRENSA", ""));
+    assert(contains(r2.corpo, "\"acumulado_atual\":45"), "45 ciclos: " + r2.corpo);
 }
 
 test fn desgaste_vencido_e_publica_evento() ={
@@ -125,7 +151,7 @@ test fn desgaste_vencido_e_publica_evento() ={
     // Aponta 105 ciclos acumulados (105 >= 100 -> VENCIDO)
     _evento(manutencao::descritor().ao_evento, k::Evento {
         id: 1, tipo: "producao.etapa_apontada", origem: "producao",
-        corpo: "posto=PRENSA&delta_boas=100&delta_refugo=5&tempo_min=1.0", criado_em: now_ms()
+        dados: "posto=PRENSA&delta_boas=100&delta_refugo=5&tempo_min=1.0", ts: now_ms()
     });
 
     k::Resposta r = _rotear(manutencao::descritor().rotear, _req("GET", "/preventivas?posto=PRENSA", ""));
@@ -143,7 +169,7 @@ test fn executar_preventiva_e_historico() ={
     // Acumula 60 ciclos (vencido)
     _evento(manutencao::descritor().ao_evento, k::Evento {
         id: 1, tipo: "producao.etapa_apontada", origem: "producao",
-        corpo: "posto=PRENSA&delta_boas=60&delta_refugo=0&tempo_min=1.0", criado_em: now_ms()
+        dados: "posto=PRENSA&delta_boas=60&delta_refugo=0&tempo_min=1.0", ts: now_ms()
     });
 
     // Técnico executa a manutenção preventiva
