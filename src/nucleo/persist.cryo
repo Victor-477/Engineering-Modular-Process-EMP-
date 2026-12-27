@@ -16,6 +16,13 @@
 //  sobre os mesmos dados é recusada ao abrir. Para copiar com o sistema
 //  no ar, use copiar() (POST /api/sistema/backup), não o Explorer.
 //
+//  Cifra: com ERP_CHAVE, tudo o que é gravado (registros e trilha) vai em
+//  AES-256-GCM, inclusive o nome da chave de cada registro. Ficam à vista
+//  só o módulo, a coleção, a quantidade de registros e, na trilha, a hora
+//  e a rota. Um valor adulterado ou trocado de lugar não abre. Vale para
+//  todas as coleções: um módulo novo não precisa declarar o que é pessoal.
+//  Os módulos continuam vendo os valores abertos.
+//
 //  Migração: na primeira vez que uma coleção é carregada, o antigo
 //  `<dir>/<colecao>.json` é importado. O arquivo fica onde está, como
 //  cópia do que havia, e não é mais lido nem atualizado.
@@ -24,6 +31,175 @@
 int _h = 0;
 string _base = "";
 bool _aberta = false;       // há transação em andamento
+
+// ── cifra ─────────────────────────────────────────────────
+
+string _chave = "";         // de ERP_CHAVE; "" grava aberto
+string _antiga = "";        // de ERP_CHAVE_ANTIGA, só para trocar a chave
+string _k_valor = "";
+string _k_nome = "";
+int _cifrado_desde = 0;
+
+fn _conferir_chave(string nome, string chave) -> string ={
+    string c = lower(trim(chave));
+    if (len(c) == 0) { return ""; }
+    bool boa = len(c) == 64;
+    for (string d in split(c, "")) { if (!contains("0123456789abcdef", d)) { boa = false; } }
+    if (!boa) { throw("persist: " + nome + " deve ter 64 dígitos hexadecimais; gere uma com emp --gerar-chave"); }
+    return c;
+}
+
+// Vale a partir do próximo abrir().
+pub fn usar_chave(string chave, string antiga) ={
+    _chave = _conferir_chave("ERP_CHAVE", chave);
+    _antiga = _conferir_chave("ERP_CHAVE_ANTIGA", antiga);
+}
+
+// ERP_CHAVE, ou o arquivo apontado por ERP_CHAVE_ARQUIVO.
+pub fn chave_do_ambiente() ={
+    string c = env("ERP_CHAVE");
+    string arq = env("ERP_CHAVE_ARQUIVO");
+    if (len(c) == 0 && len(arq) > 0) {
+        if (!file_exists(arq)) { throw("persist: ERP_CHAVE_ARQUIVO não existe: " + arq); }
+        c = read_file(arq);
+        if (len(trim(c)) == 0) { throw("persist: ERP_CHAVE_ARQUIVO está vazio: " + arq); }
+    }
+    usar_chave(c, env("ERP_CHAVE_ANTIGA"));
+}
+
+fn _derivar(string chave) ={
+    _k_valor = len(chave) > 0 ? hmac_sha256(chave, "emp valor v1") : "";
+    _k_nome = len(chave) > 0 ? hmac_sha256(chave, "emp nome v1") : "";
+}
+
+// Os valores estão sendo gravados cifrados?
+pub fn cifrado() -> bool ={
+    return len(_k_valor) > 0;
+}
+
+// Quando o banco passou a ser cifrado (ms); 0 se não é.
+pub fn cifrado_desde() -> int ={
+    return _cifrado_desde;
+}
+
+// Como a chave do registro aparece na tabela.
+fn _nome(string modulo, string colecao, string chave) -> string ={
+    if (len(_k_nome) == 0) { return chave; }
+    return hmac_sha256(_k_nome, modulo + "\n" + colecao + "\n" + chave);
+}
+
+// O lugar vai junto na autenticação: copiar o valor de um registro para
+// outro (o hash de senha de um usuário, por exemplo) não abre.
+fn _fechado(string modulo, string colecao, string nome, string chave, string valor) -> string ={
+    if (len(_k_valor) == 0) { return valor; }
+    return aes_gcm_encrypt(_k_valor, to_string(len(chave)) + ":" + chave + valor, modulo + "\n" + colecao + "\n" + nome);
+}
+
+struct Registro { string chave; string valor; }
+
+fn _aberto(string modulo, string colecao, string nome, string valor) -> Registro ={
+    if (len(_k_valor) == 0) { return Registro { chave: nome, valor: valor }; }
+    string s = "";
+    try {
+        s = aes_gcm_decrypt(_k_valor, valor, modulo + "\n" + colecao + "\n" + nome);
+    } catch (string e) {
+        throw("persist: um registro de " + modulo + "/" + colecao + " foi alterado por fora ou está corrompido; restaure uma cópia");
+    }
+    int dp = find(s, ":");
+    int n = parse_int(s[0..dp]) ?? 0;
+    return Registro { chave: s[dp + 1..dp + 1 + n], valor: s[dp + 1 + n..] };
+}
+
+fn _trilha(string texto, string ts, string acao) -> string ={
+    if (len(_k_valor) == 0) { return texto; }
+    return aes_gcm_encrypt(_k_valor, texto, "auditoria\n" + ts + "\n" + acao);
+}
+
+fn _trilha_aberta(string texto, string ts, string acao) -> string ={
+    if (len(_k_valor) == 0) { return texto; }
+    try { return aes_gcm_decrypt(_k_valor, texto, "auditoria\n" + ts + "\n" + acao); } catch (string e) { return "(linha adulterada)"; }
+}
+
+fn _prova_abre(string chave, string prova) -> bool ={
+    if (len(chave) == 0) { return false; }
+    _derivar(chave);
+    try { return aes_gcm_decrypt(_k_valor, prova, "prova") == "emp"; } catch (string e) { return false; }
+}
+
+// Regrava tudo da chave `de` ("" = aberto) para _chave, numa transação só:
+// interrompido, o banco continua como estava. Aos poucos, porque os XML das
+// notas não cabem todos na memória.
+fn _recifrar(int h, string de) ={
+    print("  cifrando os dados com a chave nova; não desligue...");
+    db_exec(h, "PRAGMA secure_delete=ON", []);
+    db_exec(h, "BEGIN IMMEDIATE", []);
+    db_exec(h, "CREATE TABLE registros_novos(modulo TEXT NOT NULL, colecao TEXT NOT NULL, chave TEXT NOT NULL, valor TEXT NOT NULL, PRIMARY KEY(modulo, colecao, chave)) WITHOUT ROWID", []);
+    string[] onde = ["", "", ""];
+    while (true) {
+        map<string,string>[] l = db_query(h, "SELECT modulo, colecao, chave, valor FROM registros WHERE (modulo, colecao, chave) > (?,?,?) ORDER BY modulo, colecao, chave LIMIT 200", onde);
+        if (len(l) == 0) { break; }
+        _derivar(de);
+        Registro[] abertos = [];
+        for (map<string,string> x in l) { abertos = concat(abertos, [_aberto(x["modulo"], x["colecao"], x["chave"], x["valor"])]); }
+        _derivar(_chave);
+        for (int i in 0..len(l)) {
+            string m = l[i]["modulo"];
+            string c = l[i]["colecao"];
+            Registro a = abertos[i];
+            string nome = _nome(m, c, a.chave);
+            db_exec(h, "INSERT INTO registros_novos VALUES(?,?,?,?)", [m, c, nome, _fechado(m, c, nome, a.chave, a.valor)]);
+        }
+        map<string,string> fim = l[len(l) - 1];
+        onde = [fim["modulo"], fim["colecao"], fim["chave"]];
+    }
+    db_exec(h, "DROP TABLE registros", []);
+    db_exec(h, "ALTER TABLE registros_novos RENAME TO registros", []);
+    string ult = "0";
+    while (true) {
+        map<string,string>[] l = db_query(h, "SELECT id, ts, usuario, acao, detalhe FROM auditoria WHERE id > CAST(? AS INTEGER) ORDER BY id LIMIT 500", [ult]);
+        if (len(l) == 0) { break; }
+        for (map<string,string> x in l) {
+            _derivar(de);
+            string u = _trilha_aberta(x["usuario"], x["ts"], x["acao"]);
+            string d = _trilha_aberta(x["detalhe"], x["ts"], x["acao"]);
+            _derivar(_chave);
+            db_exec(h, "UPDATE auditoria SET usuario=?, detalhe=? WHERE id=?", [_trilha(u, x["ts"], x["acao"]), _trilha(d, x["ts"], x["acao"]), x["id"]]);
+            ult = x["id"];
+        }
+    }
+    _derivar(_chave);
+    db_exec(h, "INSERT INTO cifra VALUES(1, ?, ?, 0) ON CONFLICT DO UPDATE SET prova=excluded.prova, limpa=0",
+        [aes_gcm_encrypt(_k_valor, "emp", "prova"), to_string(now_ms())]);
+    db_exec(h, "COMMIT", []);
+}
+
+// Deixa _k_valor/_k_nome prontos para este banco, ou recusa abri-lo.
+fn _abrir_cifra(int h) ={
+    _derivar("");
+    _cifrado_desde = 0;
+    map<string,string>[] c = db_query(h, "SELECT prova, desde, limpa FROM cifra", []);
+    if (len(c) == 0) {
+        if (len(_chave) == 0) { return; }
+        _recifrar(h, "");
+    } else {
+        if (len(_chave) == 0) { throw("persist: estes dados estão cifrados; defina ERP_CHAVE (ou ERP_CHAVE_ARQUIVO) com a chave usada neles"); }
+        if (!_prova_abre(_chave, c[0]["prova"])) {
+            if (!_prova_abre(_antiga, c[0]["prova"])) { throw("persist: ERP_CHAVE não é a chave destes dados"); }
+            _recifrar(h, _antiga);
+        }
+        _derivar(_chave);
+    }
+    c = db_query(h, "SELECT desde, limpa FROM cifra", []);
+    _cifrado_desde = parse_int(c[0]["desde"]) ?? 0;
+    if (c[0]["limpa"] == "0") {
+        // O que foi aberto ainda pode estar em páginas livres e no WAL.
+        db_exec(h, "VACUUM", []);
+        db_query(h, "PRAGMA wal_checkpoint(TRUNCATE)", []);
+        db_exec(h, "UPDATE cifra SET limpa=1", []);
+    }
+}
+
+// ── banco ─────────────────────────────────────────────────
 
 pub fn abrir(string arquivo) ={
     if (_h > 0) { fechar(); }
@@ -43,7 +219,10 @@ pub fn abrir(string arquivo) ={
     // Coleções que já existem, mesmo vazias: não se importa duas vezes.
     db_exec(h, "CREATE TABLE IF NOT EXISTS colecoes(modulo TEXT NOT NULL, colecao TEXT NOT NULL, desde INTEGER NOT NULL, PRIMARY KEY(modulo, colecao)) WITHOUT ROWID", []);
     db_exec(h, "CREATE TABLE IF NOT EXISTS auditoria(id INTEGER PRIMARY KEY, ts INTEGER NOT NULL, usuario TEXT NOT NULL, acao TEXT NOT NULL, detalhe TEXT NOT NULL)", []);
+    // Uma linha: a prova de que a chave é a certa. Sem linha, dados abertos.
+    db_exec(h, "CREATE TABLE IF NOT EXISTS cifra(id INTEGER PRIMARY KEY CHECK(id=1), prova TEXT NOT NULL, desde INTEGER NOT NULL, limpa INTEGER NOT NULL)", []);
     db_exec(h, "COMMIT", []);
+    try { _abrir_cifra(h); } catch (string e) { _derivar(""); db_close(h); throw(e); }
     _h = h;
     _aberta = false;
     string[] partes = split(replace(arquivo, "\\", "/"), "/");
@@ -130,32 +309,42 @@ fn _importar(string dir, string colecao) ={
     print("  importado para o banco: " + arq);
 }
 
-pub fn carregar(string dir, string colecao) -> map<string,string> ={
-    _importar(dir, colecao);
+fn _tudo(string m, string colecao) -> map<string,string> ={
     map<string,string> dados = {};
-    for (map<string,string> l in db_query(_banco(), "SELECT chave, valor FROM registros WHERE modulo=? AND colecao=?", [_modulo(dir), colecao])) {
-        dados[l["chave"]] = l["valor"];
+    for (map<string,string> l in db_query(_banco(), "SELECT chave, valor FROM registros WHERE modulo=? AND colecao=?", [m, colecao])) {
+        Registro a = _aberto(m, colecao, l["chave"], l["valor"]);
+        dados[a.chave] = a.valor;
     }
     return dados;
+}
+
+pub fn carregar(string dir, string colecao) -> map<string,string> ={
+    _importar(dir, colecao);
+    return _tudo(_modulo(dir), colecao);
 }
 
 // Um registro só, direto do banco: para coleções grandes demais para
 // ficar em memória. "" quando não existe.
 pub fn ler(string dir, string colecao, string chave) -> string ={
-    map<string,string>[] l = db_query(_banco(), "SELECT valor FROM registros WHERE modulo=? AND colecao=? AND chave=?", [_modulo(dir), colecao, chave]);
+    string m = _modulo(dir);
+    string nome = _nome(m, colecao, chave);
+    map<string,string>[] l = db_query(_banco(), "SELECT valor FROM registros WHERE modulo=? AND colecao=? AND chave=?", [m, colecao, nome]);
     if (len(l) == 0) { return ""; }
-    return l[0]["valor"];
+    return _aberto(m, colecao, nome, l[0]["valor"]).valor;
 }
 
 pub fn gravar(string dir, string colecao, string chave, string valor) -> bool ={
+    string m = _modulo(dir);
+    string nome = _nome(m, colecao, chave);
     _registrar(dir, colecao);
     _escrever("INSERT INTO registros VALUES(?,?,?,?) ON CONFLICT DO UPDATE SET valor=excluded.valor",
-        [_modulo(dir), colecao, chave, valor]);
+        [m, colecao, nome, _fechado(m, colecao, nome, chave, valor)]);
     return true;
 }
 
 pub fn apagar(string dir, string colecao, string chave) -> bool ={
-    _escrever("DELETE FROM registros WHERE modulo=? AND colecao=? AND chave=?", [_modulo(dir), colecao, chave]);
+    string m = _modulo(dir);
+    _escrever("DELETE FROM registros WHERE modulo=? AND colecao=? AND chave=?", [m, colecao, _nome(m, colecao, chave)]);
     return true;
 }
 
@@ -163,8 +352,15 @@ pub fn apagar(string dir, string colecao, string chave) -> bool ={
 // uma chave só, gravar() não depende do tamanho da coleção.
 pub fn salvar(string dir, string colecao, map<string,string> dados) -> bool ={
     string m = _modulo(dir);
-    string tudo = json_encode(dados);
     _registrar(dir, colecao);
+    if (len(_k_valor) > 0) {
+        // Cifrado, o mesmo valor nunca se repete: a comparação é aqui.
+        map<string,string> antes = _tudo(m, colecao);
+        for (string c in keys(antes)) { if (!has(dados, c)) { apagar(dir, colecao, c); } }
+        for (string c in keys(dados)) { if (!has(antes, c) || antes[c] != dados[c]) { gravar(dir, colecao, c, dados[c]); } }
+        return true;
+    }
+    string tudo = json_encode(dados);
     _escrever("DELETE FROM registros WHERE modulo=? AND colecao=? AND chave NOT IN (SELECT key FROM json_each(?))",
         [m, colecao, tudo]);
     _escrever("INSERT INTO registros SELECT ?, ?, key, value FROM json_each(?) WHERE true ON CONFLICT DO UPDATE SET valor=excluded.valor WHERE valor IS NOT excluded.valor",
@@ -186,17 +382,23 @@ pub fn maior_id(map<string,string> dados) -> int ={
 // ── auditoria e cópia ─────────────────────────────────────
 
 pub fn auditar(string usuario, string acao, string detalhe) ={
+    string ts = to_string(now_ms());
     _escrever("INSERT INTO auditoria(ts, usuario, acao, detalhe) VALUES(?,?,?,?)",
-        [to_string(now_ms()), usuario, acao, detalhe]);
+        [ts, _trilha(usuario, ts, acao), acao, _trilha(detalhe, ts, acao)]);
 }
 
 // Da mais nova para a mais velha; antes = id a partir do qual continuar.
 pub fn auditoria(int limite, int antes) -> map<string,string>[] ={
-    return db_query(_banco(), "SELECT id, ts, usuario, acao, detalhe FROM auditoria WHERE ?1 = '0' OR id < CAST(?1 AS INTEGER) ORDER BY id DESC LIMIT CAST(?2 AS INTEGER)",
+    map<string,string>[] l = db_query(_banco(), "SELECT id, ts, usuario, acao, detalhe FROM auditoria WHERE ?1 = '0' OR id < CAST(?1 AS INTEGER) ORDER BY id DESC LIMIT CAST(?2 AS INTEGER)",
         [to_string(antes), to_string(limite)]);
+    for (map<string,string> x in l) {
+        x["usuario"] = _trilha_aberta(x["usuario"], x["ts"], x["acao"]);
+        x["detalhe"] = _trilha_aberta(x["detalhe"], x["ts"], x["acao"]);
+    }
+    return l;
 }
 
-// Cópia íntegra com o sistema no ar. `destino` não pode existir.
+// Cópia íntegra com o sistema no ar, cifrada se o banco é cifrado. `destino` não pode existir.
 pub fn copiar(string destino) ={
     confirmar();            // VACUUM não roda dentro de transação
     db_exec(_banco(), "VACUUM INTO ?", [destino]);

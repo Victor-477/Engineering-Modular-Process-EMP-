@@ -26,6 +26,7 @@ import "relatorios/relatorios.cryo"    as relatorios;
 import "coleta/coleta.cryo"            as coleta;
 import "arquivamento/arquivamento.cryo" as arquivamento;
 import "nfe/nfe.cryo"                  as nfe;
+import "financeiro/financeiro.cryo"    as financeiro;
 
 pub fn todos() -> k::Modulo[] ={
     return [
@@ -44,6 +45,7 @@ pub fn todos() -> k::Modulo[] ={
         relatorios::descritor(),
         coleta::descritor(),
         arquivamento::descritor(),
-        nfe::descritor()
+        nfe::descritor(),
+        financeiro::descritor()
     ];
 }

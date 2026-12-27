@@ -1,316 +1,811 @@
-From 0e7fa95fa9d2b29aa356c7b358213860acf15f3c Mon Sep 17 00:00:00 2001
+From eaeb85e26686ca3089a05691fa6b8a8365f2ee1d Mon Sep 17 00:00:00 2001
 From: Claude <noreply@anthropic.com>
-Date: Sat, 26 Dec 2026 15:35:09 +0000
-Subject: [PATCH 1/2] Declara as nativas db_*, digest_b64, pfx_* e http_request
+Date: Sun, 27 Dec 2026 02:10:53 +0000
+Subject: [PATCH] feat(std): payments (Pix, boleto, multa e juros) e qr (QR
+ Code)
 
 Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
 Claude-Session: https://claude.ai/code/session_015fJ9rEdUC5NfjFejpZniyy
 ---
- backends.py            |  5 ++++-
- lib/pyro_ai.cryo       |  2 ++
- security.py            | 18 +++++++++++++++++-
- selfhost/codegen.cryo  |  8 ++++++++
- selfhost/semantic.cryo |  2 ++
- semantic.py            |  5 ++++-
- typecheck.py           |  6 ++++--
- 7 files changed, 41 insertions(+), 5 deletions(-)
+ README.md                        |   2 +-
+ lib/payments.cryo                | 337 +++++++++++++++++++++++++++++++
+ lib/qr.cryo                      | 332 ++++++++++++++++++++++++++++++
+ lib/tests/std_payments_test.cryo |  90 +++++++++
+ 4 files changed, 760 insertions(+), 1 deletion(-)
+ create mode 100644 lib/payments.cryo
+ create mode 100644 lib/qr.cryo
+ create mode 100644 lib/tests/std_payments_test.cryo
 
-diff --git a/backends.py b/backends.py
-index 16c9be4..f87ea6b 100644
---- a/backends.py
-+++ b/backends.py
-@@ -52,6 +52,9 @@ _CALL_TAG = {
-     'sha512': 'crypto', 'pbkdf2_sha256': 'crypto',
-     'aes_gcm_encrypt': 'crypto', 'aes_gcm_decrypt': 'crypto',
-     'base64url_encode': 'crypto', 'base64url_decode': 'crypto',
-+    # SQLite, PKCS#12 and mutual TLS: only the Go VM carries them
-+    'db_open': 'db', 'db_exec': 'db', 'db_query': 'db', 'db_close': 'db',
-+    'digest_b64': 'cert', 'pfx_info': 'cert', 'pfx_sign': 'cert', 'http_request': 'cert',
-     'append_file': 'fs', 'read_file': 'fs', 'write_file': 'fs',
-     'write_file_atomic': 'fs', 'read_bytes': 'fs', 'write_bytes': 'fs',
-     'file_exists': 'fs', 'is_dir': 'fs', 'list_dir': 'fs', 'make_dir': 'fs',
-@@ -84,7 +87,7 @@ _SUPPORTS = {
-              'convfn', 'mathfn', 'mapremove', 'strfn', 'trycatch',
-              'optional', 'cast', 'input', 'json', 'http', 'http_server',
-              'concurrency', 'crypto', 'fs', 'vm_nest', 'polyglot',
--             'threads', 'gfx'},
-+             'threads', 'gfx', 'db', 'cert'},
-     'c':    {'float', 'string', 'array', 'struct', 'enum', 'trycatch', 'mathfn'},
-     'node': {'float', 'string', 'array', 'map', 'struct', 'enum', 'optional',
-              'json', 'cast', 'trycatch', 'convfn', 'mathfn', 'mapremove', 'strfn',
-diff --git a/lib/pyro_ai.cryo b/lib/pyro_ai.cryo
-index 0b0166a..a3ab17f 100644
---- a/lib/pyro_ai.cryo
-+++ b/lib/pyro_ai.cryo
-@@ -105,6 +105,8 @@ pub fn pyro_native_name(int nid) -> string ={
-         114 => "surf_line", 115 => "surf_circle", 116 => "surf_tri", 117 => "surf_blit", 118 => "surf_save_bmp", 119 => "surf_free",
-         120 => "sha512", 121 => "pbkdf2_sha256", 122 => "aes_gcm_encrypt", 123 => "aes_gcm_decrypt",
-         124 => "base64url_encode", 125 => "base64url_decode",
-+        126 => "db_open", 127 => "db_exec", 128 => "db_query", 129 => "db_close",
-+        130 => "digest_b64", 131 => "pfx_info", 132 => "pfx_sign", 133 => "http_request",
-         _ => "native_" + to_string(nid)
-     };
- }
-diff --git a/security.py b/security.py
-index b4fcd9b..d25c461 100644
---- a/security.py
-+++ b/security.py
-@@ -47,6 +47,8 @@ _SENSITIVE = {
-                   "comes from untrusted input."),
-     'http_post': ('MEDIUM', 'net-egress',
-                   "http_post() sends data over the network — confirm destination and content."),
-+    'http_request': ('MEDIUM', 'net-egress',
-+                  "http_request() sends data over the network — confirm destination and content."),
-     'llm':   ('LOW', 'llm-egress',
-               "llm() sends the prompt to an external endpoint (CRYO_LLM_URL)."),
-     'agent': ('LOW', 'llm-egress',
-@@ -66,7 +68,7 @@ _TAINT_SOURCES = {
-     'input', 'input_int', 'input_num', 'pyro_read',
-     'pyro_args', 'pyro_env',
-     'http_get', 'http_post',
--    'llm', 'agent',
-+    'llm', 'agent', 'http_request',
-     # 11.15 — the natives added in 11.6-11.8 are untrusted sources too. Their
-     # absence meant a program built entirely on the newer I/O audited clean.
-     'read_file', 'exec',
-@@ -120,6 +122,20 @@ _TAINT_SINKS = {
-     'delete_file':     (0, 'HIGH', 'tainted-path',
-                         "deletion path coming from untrusted input — a "
-                         "traversal here destroys data rather than leaking it."),
-+    'db_open':         (0, 'HIGH', 'tainted-path',
-+                        "database path coming from untrusted input — "
-+                        "normalize and confine it."),
-+    'db_exec':         (1, 'HIGH', 'tainted-sql',
-+                        "SQL text built from untrusted input — SQL injection "
-+                        "(write `?` in the SQL and pass the value in the "
-+                        "parameters array)."),
-+    'db_query':        (1, 'HIGH', 'tainted-sql',
-+                        "SQL text built from untrusted input — SQL injection "
-+                        "(write `?` in the SQL and pass the value in the "
-+                        "parameters array)."),
-+    'http_request':    (1, 'HIGH', 'tainted-ssrf',
-+                        "URL coming from untrusted input — SSRF risk "
-+                        "(validate the host against an allowlist)."),
-     'make_dir':        (0, 'MEDIUM', 'tainted-path',
-                         "directory path coming from untrusted input — "
-                         "normalize and confine it."),
-diff --git a/selfhost/codegen.cryo b/selfhost/codegen.cryo
-index a04a71b..3cba308 100644
---- a/selfhost/codegen.cryo
-+++ b/selfhost/codegen.cryo
-@@ -349,6 +349,14 @@ fn nativeId(string name) -> int ={
-     if (name == "aes_gcm_decrypt"){ return 123; }
-     if (name == "base64url_encode"){ return 124; }
-     if (name == "base64url_decode"){ return 125; }
-+    if (name == "db_open")     { return 126; }
-+    if (name == "db_exec")     { return 127; }
-+    if (name == "db_query")    { return 128; }
-+    if (name == "db_close")    { return 129; }
-+    if (name == "digest_b64")  { return 130; }
-+    if (name == "pfx_info")    { return 131; }
-+    if (name == "pfx_sign")    { return 132; }
-+    if (name == "http_request"){ return 133; }
-     return -1;
- }
- // consumes a type annotation at the cursor: primitive/custom IDENT, map<...> /
-diff --git a/selfhost/semantic.cryo b/selfhost/semantic.cryo
-index 46c4719..84c911e 100644
---- a/selfhost/semantic.cryo
-+++ b/selfhost/semantic.cryo
-@@ -90,6 +90,8 @@ fn isBuiltin(string n) -> bool ={
-     if (n == "surf_line" || n == "surf_circle" || n == "surf_tri" || n == "surf_blit" || n == "surf_save_bmp" || n == "surf_free") { return true; }
-     if (n == "sha512" || n == "pbkdf2_sha256" || n == "aes_gcm_encrypt" || n == "aes_gcm_decrypt") { return true; }
-     if (n == "base64url_encode" || n == "base64url_decode") { return true; }
-+    if (n == "db_open" || n == "db_exec" || n == "db_query" || n == "db_close") { return true; }
-+    if (n == "digest_b64" || n == "pfx_info" || n == "pfx_sign" || n == "http_request") { return true; }
-     if (n == "json_encode" || n == "json_decode") { return true; }
-     if (n == "http_get" || n == "http_post" || n == "sleep") { return true; }
-     if (n == "write_bytes" || n == "read_file" || n == "args" || n == "http_serve") { return true; }
-diff --git a/semantic.py b/semantic.py
-index 10338e5..2a7cb80 100644
---- a/semantic.py
-+++ b/semantic.py
-@@ -72,6 +72,8 @@ BUILTINS: Set[str] = {
-     'surf_line', 'surf_circle', 'surf_tri', 'surf_blit', 'surf_save_bmp', 'surf_free',
-     'sha512', 'pbkdf2_sha256', 'aes_gcm_encrypt', 'aes_gcm_decrypt',
-     'base64url_encode', 'base64url_decode',
-+    'db_open', 'db_exec', 'db_query', 'db_close',             # SQLite
-+    'digest_b64', 'pfx_info', 'pfx_sign', 'http_request',     # client certificates
-     'json_encode', 'json_decode',
-     'http_get', 'http_post', 'sleep', 'write_bytes', 'read_file', 'args', 'http_serve',
-     'fields_of', 'members_of', 'name_of', 'parse_enum',       # compile-time reflection
-@@ -128,7 +130,8 @@ GATED_BUILTINS = {
-     'append_file': 'write',
-     'write_file_atomic': 'write', 'make_dir': 'write', 'delete_file': 'write',
-     'surf_save_bmp': 'write',
--    'http_get': 'net', 'http_post': 'net',
-+    'http_get': 'net', 'http_post': 'net', 'http_request': 'net',
-+    'db_open': 'write', 'pfx_info': 'read', 'pfx_sign': 'read',
-     'http_serve': 'net', 'http_listen': 'net',
-     'exec': 'exec', 'polyglot_exec': 'exec',
-     'env': 'env',
-diff --git a/typecheck.py b/typecheck.py
-index bc64c40..99a3fc1 100644
---- a/typecheck.py
-+++ b/typecheck.py
-@@ -52,14 +52,16 @@ for _t, _names in (
-           'exp log input_num fbuf_get'),
-     (INT, 'len to_int find index_of count sign gcd now_ms monotonic_ms '
-           'monotonic_us random_int byte_len input_int cpu_count surf_get '
--          'fbuf_len atomic_load atomic_add'),
-+          'fbuf_len atomic_load atomic_add db_open db_exec'),
-     (STR, 'to_string upper lower trim replace substr join repeat pad_start '
-           'pad_end json_encode input url_encode url_decode sha256 hmac_sha256 '
-           'sha512 pbkdf2_sha256 random_token base64url_encode typeof '
--          'schema_of'),
-+          'schema_of digest_b64 pfx_sign'),
-     (BOOL, 'has contains starts_with ends_with file_exists is_dir'),
-     (('arr', STR), 'split list_dir args asset_names'),
-     (('arr', INT), 'read_bytes'),
-+    (('map', STR, STR), 'pfx_info http_request'),
-+    (('arr', ('map', STR, STR)), 'db_query'),
- ):
-     for _n in _names.split():
-         _RET[_n] = _t
--- 
-2.43.0
-
-
-From df81567284b47fc3e7a381c711707a7b6e78facf Mon Sep 17 00:00:00 2001
-From: Claude <noreply@anthropic.com>
-Date: Sat, 26 Dec 2026 19:18:58 +0000
-Subject: [PATCH 2/2] Declara http_start e http_poll
-
-Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
-Claude-Session: https://claude.ai/code/session_015fJ9rEdUC5NfjFejpZniyy
----
- backends.py            | 1 +
- lib/pyro_ai.cryo       | 2 +-
- security.py            | 5 +++++
- selfhost/codegen.cryo  | 2 ++
- selfhost/semantic.cryo | 2 +-
- semantic.py            | 4 ++--
- typecheck.py           | 4 ++--
- 7 files changed, 14 insertions(+), 6 deletions(-)
-
-diff --git a/backends.py b/backends.py
-index f87ea6b..b5cb957 100644
---- a/backends.py
-+++ b/backends.py
-@@ -55,6 +55,7 @@ _CALL_TAG = {
-     # SQLite, PKCS#12 and mutual TLS: only the Go VM carries them
-     'db_open': 'db', 'db_exec': 'db', 'db_query': 'db', 'db_close': 'db',
-     'digest_b64': 'cert', 'pfx_info': 'cert', 'pfx_sign': 'cert', 'http_request': 'cert',
-+    'http_start': 'cert', 'http_poll': 'cert',
-     'append_file': 'fs', 'read_file': 'fs', 'write_file': 'fs',
-     'write_file_atomic': 'fs', 'read_bytes': 'fs', 'write_bytes': 'fs',
-     'file_exists': 'fs', 'is_dir': 'fs', 'list_dir': 'fs', 'make_dir': 'fs',
-diff --git a/lib/pyro_ai.cryo b/lib/pyro_ai.cryo
-index a3ab17f..95ce1fc 100644
---- a/lib/pyro_ai.cryo
-+++ b/lib/pyro_ai.cryo
-@@ -106,7 +106,7 @@ pub fn pyro_native_name(int nid) -> string ={
-         120 => "sha512", 121 => "pbkdf2_sha256", 122 => "aes_gcm_encrypt", 123 => "aes_gcm_decrypt",
-         124 => "base64url_encode", 125 => "base64url_decode",
-         126 => "db_open", 127 => "db_exec", 128 => "db_query", 129 => "db_close",
--        130 => "digest_b64", 131 => "pfx_info", 132 => "pfx_sign", 133 => "http_request",
-+        130 => "digest_b64", 131 => "pfx_info", 132 => "pfx_sign", 133 => "http_request", 134 => "http_start", 135 => "http_poll",
-         _ => "native_" + to_string(nid)
-     };
- }
-diff --git a/security.py b/security.py
-index d25c461..38f7a7a 100644
---- a/security.py
-+++ b/security.py
-@@ -49,6 +49,8 @@ _SENSITIVE = {
-                   "http_post() sends data over the network — confirm destination and content."),
-     'http_request': ('MEDIUM', 'net-egress',
-                   "http_request() sends data over the network — confirm destination and content."),
-+    'http_start': ('MEDIUM', 'net-egress',
-+                  "http_start() sends data over the network — confirm destination and content."),
-     'llm':   ('LOW', 'llm-egress',
-               "llm() sends the prompt to an external endpoint (CRYO_LLM_URL)."),
-     'agent': ('LOW', 'llm-egress',
-@@ -136,6 +138,9 @@ _TAINT_SINKS = {
-     'http_request':    (1, 'HIGH', 'tainted-ssrf',
-                         "URL coming from untrusted input — SSRF risk "
-                         "(validate the host against an allowlist)."),
-+    'http_start':      (1, 'HIGH', 'tainted-ssrf',
-+                        "URL coming from untrusted input — SSRF risk "
-+                        "(validate the host against an allowlist)."),
-     'make_dir':        (0, 'MEDIUM', 'tainted-path',
-                         "directory path coming from untrusted input — "
-                         "normalize and confine it."),
-diff --git a/selfhost/codegen.cryo b/selfhost/codegen.cryo
-index 3cba308..d92ecf9 100644
---- a/selfhost/codegen.cryo
-+++ b/selfhost/codegen.cryo
-@@ -357,6 +357,8 @@ fn nativeId(string name) -> int ={
-     if (name == "pfx_info")    { return 131; }
-     if (name == "pfx_sign")    { return 132; }
-     if (name == "http_request"){ return 133; }
-+    if (name == "http_start"){ return 134; }
-+    if (name == "http_poll"){ return 135; }
-     return -1;
- }
- // consumes a type annotation at the cursor: primitive/custom IDENT, map<...> /
-diff --git a/selfhost/semantic.cryo b/selfhost/semantic.cryo
-index 84c911e..571e529 100644
---- a/selfhost/semantic.cryo
-+++ b/selfhost/semantic.cryo
-@@ -91,7 +91,7 @@ fn isBuiltin(string n) -> bool ={
-     if (n == "sha512" || n == "pbkdf2_sha256" || n == "aes_gcm_encrypt" || n == "aes_gcm_decrypt") { return true; }
-     if (n == "base64url_encode" || n == "base64url_decode") { return true; }
-     if (n == "db_open" || n == "db_exec" || n == "db_query" || n == "db_close") { return true; }
--    if (n == "digest_b64" || n == "pfx_info" || n == "pfx_sign" || n == "http_request") { return true; }
-+    if (n == "digest_b64" || n == "pfx_info" || n == "pfx_sign" || n == "http_request" || n == "http_start" || n == "http_poll") { return true; }
-     if (n == "json_encode" || n == "json_decode") { return true; }
-     if (n == "http_get" || n == "http_post" || n == "sleep") { return true; }
-     if (n == "write_bytes" || n == "read_file" || n == "args" || n == "http_serve") { return true; }
-diff --git a/semantic.py b/semantic.py
-index 2a7cb80..0726f3e 100644
---- a/semantic.py
-+++ b/semantic.py
-@@ -73,7 +73,7 @@ BUILTINS: Set[str] = {
-     'sha512', 'pbkdf2_sha256', 'aes_gcm_encrypt', 'aes_gcm_decrypt',
-     'base64url_encode', 'base64url_decode',
-     'db_open', 'db_exec', 'db_query', 'db_close',             # SQLite
--    'digest_b64', 'pfx_info', 'pfx_sign', 'http_request',     # client certificates
-+    'digest_b64', 'pfx_info', 'pfx_sign', 'http_request', 'http_start', 'http_poll',     # client certificates
-     'json_encode', 'json_decode',
-     'http_get', 'http_post', 'sleep', 'write_bytes', 'read_file', 'args', 'http_serve',
-     'fields_of', 'members_of', 'name_of', 'parse_enum',       # compile-time reflection
-@@ -130,7 +130,7 @@ GATED_BUILTINS = {
-     'append_file': 'write',
-     'write_file_atomic': 'write', 'make_dir': 'write', 'delete_file': 'write',
-     'surf_save_bmp': 'write',
--    'http_get': 'net', 'http_post': 'net', 'http_request': 'net',
-+    'http_get': 'net', 'http_post': 'net', 'http_request': 'net', 'http_start': 'net',
-     'db_open': 'write', 'pfx_info': 'read', 'pfx_sign': 'read',
-     'http_serve': 'net', 'http_listen': 'net',
-     'exec': 'exec', 'polyglot_exec': 'exec',
-diff --git a/typecheck.py b/typecheck.py
-index 99a3fc1..c3e7da1 100644
---- a/typecheck.py
-+++ b/typecheck.py
-@@ -52,7 +52,7 @@ for _t, _names in (
-           'exp log input_num fbuf_get'),
-     (INT, 'len to_int find index_of count sign gcd now_ms monotonic_ms '
-           'monotonic_us random_int byte_len input_int cpu_count surf_get '
--          'fbuf_len atomic_load atomic_add db_open db_exec'),
-+          'fbuf_len atomic_load atomic_add db_open db_exec http_start'),
-     (STR, 'to_string upper lower trim replace substr join repeat pad_start '
-           'pad_end json_encode input url_encode url_decode sha256 hmac_sha256 '
-           'sha512 pbkdf2_sha256 random_token base64url_encode typeof '
-@@ -60,7 +60,7 @@ for _t, _names in (
-     (BOOL, 'has contains starts_with ends_with file_exists is_dir'),
-     (('arr', STR), 'split list_dir args asset_names'),
-     (('arr', INT), 'read_bytes'),
--    (('map', STR, STR), 'pfx_info http_request'),
-+    (('map', STR, STR), 'pfx_info http_request http_poll'),
-     (('arr', ('map', STR, STR)), 'db_query'),
- ):
-     for _n in _names.split():
+diff --git a/README.md b/README.md
+index 090170d..116e305 100644
+--- a/README.md
++++ b/README.md
+@@ -17,7 +17,7 @@
+ * **Static Taint Analysis & Security Audit:** Built-in vulnerability scanner checking for shell injections (`tainted-exec`), path traversals (`tainted-path`), SSRF (`tainted-ssrf`), hardcoded secrets, unvalidated deserialization, input-sized allocation, TOCTOU on paths and over-broad permission grants. Taint is scoped per function; `--strict` gates CI on HIGH findings (exit `2`).
+ * **Independent Modules:** Supports flat, cyclic-protected, de-duplicated module imports (`import "file.cryo"`), plus namespaces (`import "geo.cryo" as geo;` → `geo::area(...)`) and `pub` visibility. `geo::name` resolves anywhere an expression does, including inside `try`, `switch`, `assert` and `match`.
+ * **Packages & Tests:** `cryo.toml` path dependencies imported as `@dep/file.cryo`, with a content-pinned `cryo.lock`; `test fn` declarations run by `cryoc test` on any backend. See [Writing a library](https://victor-477.github.io/Cryo-Pyro-Documentation/#/bibliotecas) for a worked example ([Cryo-Math](https://github.com/Victor-477/Cryo-Math)).
+-* **Standard Library:** `import "@std/csv.cryo"` and friends, with nothing to install: testing, text, CSV, paths, validation (CPF, CNPJ, e-mail…), configuration, tables, command lines, logging and generic collections. Plain Cryo in [`lib/`](lib/), tested on pyro, go, node and python. See the [reference](https://victor-477.github.io/Cryo-Pyro-Documentation/#/stdlib) and [`examples/example_std.cryo`](examples/example_std.cryo).
++* **Standard Library:** `import "@std/csv.cryo"` and friends, with nothing to install: testing, text, CSV, paths, validation (CPF, CNPJ, e-mail…), Brazilian payments (Pix codes, boleto lines, late charges), QR Code, configuration, tables, command lines, logging and generic collections. Plain Cryo in [`lib/`](lib/), tested on pyro, go, node and python. See the [reference](https://victor-477.github.io/Cryo-Pyro-Documentation/#/stdlib) and [`examples/example_std.cryo`](examples/example_std.cryo).
+ * **Numeric Literals:** `0xFF`, `0b1010`, `0o17`, `1_000_000`, `3.14` and exponents (`6.022e23`, `1.5e-3`).
+ * **Generics & Traits:** `fn max_of<T>(T a, T b)` and `struct Pair<A,B>` via compile-time monomorphization; `trait`/`impl` with static dispatch and bounds (`<T: Printable>`).
+ * **Slices & Ranges:** `xs[a..b]`, `xs[a..=b]`, `xs[a..]`, `xs[..b]` on arrays *and* strings, and `a..b` as a first-class value (`int[] r = 0..5`).
+diff --git a/lib/payments.cryo b/lib/payments.cryo
+new file mode 100644
+index 0000000..44b50f9
+--- /dev/null
++++ b/lib/payments.cryo
+@@ -0,0 +1,337 @@
++// ============================================================
++//  Cryo Standard Library — Brazilian payments (`@std/payments.cryo`)
++//
++//    Pix      BR Code ("Pix copia e cola"): static, with the key in it, and
++//             dynamic, with the URL a bank gives. Reads them back too.
++//    Boleto   barcode (44 digits) <-> typed line (47 or 48 digits), with
++//             every check digit, amount and due date.
++//    Late     fine and interest on an overdue amount, in cents.
++//
++//  Money is an integer number of cents. Nothing here talks to a bank: a
++//  static Pix is paid straight to the key, and only the bank statement (or
++//  its API) says that it was paid. Draw the code with `@std/qr.cryo`.
++//
++//  Usage:
++//      import "@std/payments.cryo"
++//      string code = pix_code("financeiro@acme.com.br", "Acme Ltda", "Recife", 15990, "NF123", "");
++//      map<string,string> b = boleto_read("00190500954014481606906809350314337370000000100", "2007-12-01");
++//      print(b["amount_cents"] + " " + b["due"]);      // 100 2007-12-31
++// ============================================================
++
++import "@std/text.cryo"
++import "@std/validate.cryo"
++
++const string _PAY_AN = "ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789"
++
++fn _pay_only(string s, string allowed) -> string ={
++    string r = "";
++    for (string c in chars(s)) { if (contains(allowed, c)) { r = r + c; } }
++    return r;
++}
++
++fn _pay_digits(string s) -> bool ={
++    return len(s) > 0 && _pay_only(s, "0123456789") == s;
++}
++
++// Printable ASCII, accents folded: some bank apps refuse anything else.
++fn _pay_ascii(string s, int max) -> string ={
++    return trim(substr(trim(_pay_only(text_unaccent(s), _PAY_ASCII)), 0, max));
++}
++
++const string _PAY_ASCII = " !\"#$%&'()*+,-./0123456789:;<=>?@ABCDEFGHIJKLMNOPQRSTUVWXYZ[\\]^_`abcdefghijklmnopqrstuvwxyz{|}~"
++
++/// CRC-16/CCITT-FALSE (polynomial 1021, start FFFF) of an ASCII text, as four
++/// upper case hexadecimal digits. It is the last field of a BR Code.
++pub fn crc16(string s) -> string ={
++    int crc = 65535;
++    for (string c in chars(s)) {
++        int code = find(_PAY_ASCII, c);
++        if (code < 0) { throw("crc16: only printable ASCII"); }
++        crc = crc ^ ((code + 32) << 8);
++        for (int b = 0; b < 8; b++) {
++            crc = crc << 1;
++            if (crc > 65535) { crc = (crc ^ 4129) & 65535; }
++        }
++    }
++    string hex = "0123456789ABCDEF";
++    string r = "";
++    for (int n = 12; n >= 0; n = n - 4) { r = r + substr(hex, (crc >> n) & 15, 1); }
++    return r;
++}
++
++// ── Pix ──────────────────────────────────────────────────────
++
++/// "cpf", "cnpj", "phone", "email", "random" or "" when it is no Pix key.
++/// A phone needs the country code (+55...), or it could be read as a CPF.
++pub fn pix_key_type(string key) -> string ={
++    string k = trim(key);
++    if (starts_with(k, "+")) {
++        string d = _pay_only(k, "0123456789");
++        if (_pay_only(k, "+0123456789 ()-") != k || !starts_with(d, "55")) { return ""; }
++        return len(d) == 12 || len(d) == 13 ? "phone" : "";
++    }
++    if (is_cpf(k)) { return "cpf"; }
++    if (is_cnpj(k)) { return "cnpj"; }
++    if (is_uuid(k)) { return "random"; }
++    if (is_email(k) && len(k) <= 77) { return "email"; }
++    return "";
++}
++
++/// The key as the Pix directory stores it: no punctuation in a document or
++/// phone, lower case in an e-mail or random key. "" when it is no Pix key.
++pub fn pix_key(string key) -> string ={
++    string t = pix_key_type(key);
++    string k = trim(key);
++    if (t == "cpf") { return _pay_only(k, "0123456789"); }
++    if (t == "cnpj") { return _pay_only(upper(k), _PAY_AN); }
++    if (t == "phone") { return "+" + _pay_only(k, "0123456789"); }
++    if (t == "") { return ""; }
++    return lower(k);
++}
++
++fn _pay_tlv(string id, string value) -> string ={
++    if (len(value) > 99) { throw("pix: field " + id + " is longer than 99 characters"); }
++    return id + pad_start(to_string(len(value)), 2, "0") + value;
++}
++
++fn _pay_brcode(string method, string account, string name, string city, int cents, string txid) -> string ={
++    string who = _pay_ascii(name, 25);
++    string place = _pay_ascii(city, 15);
++    if (who == "" || place == "") { throw("pix: the receiver's name and city are required"); }
++    if (cents < 0 || cents > 999999999999) { throw("pix: invalid amount"); }
++    string s = "000201" + method + _pay_tlv("26", _pay_tlv("00", "br.gov.bcb.pix") + account) + "52040000" + "5303986";
++    if (cents > 0) {
++        s = s + _pay_tlv("54", to_string(cents / 100) + "." + pad_start(to_string(cents % 100), 2, "0"));
++    }
++    s = s + "5802BR" + _pay_tlv("59", who) + _pay_tlv("60", place) + _pay_tlv("62", _pay_tlv("05", txid)) + "6304";
++    return s + crc16(s);
++}
++
++/// The static BR Code of a key. `cents` 0 lets the payer choose the amount.
++/// `txid` (up to 25 letters and digits, "" for none) comes back in the
++/// statement; `info` is shown to the payer. Throws when a field is invalid.
++pub fn pix_code(string key, string name, string city, int cents, string txid, string info) -> string ={
++    string k = pix_key(key);
++    if (k == "") { throw("pix: invalid key"); }
++    if (len(txid) > 25 || _pay_only(upper(txid), _PAY_AN) != upper(txid)) {
++        throw("pix: txid takes up to 25 letters and digits");
++    }
++    string account = _pay_tlv("01", k);
++    string note = _pay_ascii(info, 99 - 18 - len(account) - 4);
++    if (note != "") { account = account + _pay_tlv("02", note); }
++    return _pay_brcode("", account, name, city, cents, txid == "" ? "***" : txid);
++}
++
++/// The dynamic BR Code of a charge registered at a bank: `url` is the
++/// `location` its Pix API answered. The amount is read from the bank.
++pub fn pix_code_url(string url, string name, string city) -> string ={
++    string u = trim(url);
++    if (starts_with(lower(u), "https://")) { u = substr(u, 8, len(u)); }
++    if (u == "" || len(u) > 77 || contains(u, " ")) { throw("pix: invalid location"); }
++    return _pay_brcode("010212", _pay_tlv("25", u), name, city, 0, "***");
++}
++
++// id -> value of a TLV text; the key "error" says that it is malformed.
++fn _pay_fields(string s) -> map<string, string> ={
++    map<string, string> r = {};
++    int i = 0;
++    while (i < len(s)) {
++        string size = substr(s, i + 2, 2);
++        if (i + 4 > len(s) || !_pay_digits(size) || i + 4 + to_int(size) > len(s)) { r["error"] = "malformed"; return r; }
++        r[substr(s, i, 2)] = substr(s, i + 4, to_int(size));
++        i = i + 4 + to_int(size);
++    }
++    return r;
++}
++
++fn _pay_get(map<string, string> m, string k) -> string ={
++    return has(m, k) ? m[k] : "";
++}
++
++/// Reads a "copia e cola". Never throws: `error` is "" when the code is good,
++/// and then there are `key` (static) or `url` (dynamic), `name`, `city`,
++/// `amount_cents` ("0" when open), `txid` and `info`.
++pub fn pix_read(string code) -> map<string, string> ={
++    map<string, string> r = {"error": "", "key": "", "url": "", "name": "", "city": "", "amount_cents": "0", "txid": "", "info": ""};
++    string s = trim(code);
++    if (len(s) < 20 || len(s) > 512) { r["error"] = "not a BR Code"; return r; }
++    for (string c in chars(s)) {
++        if (!contains(_PAY_ASCII, c)) { r["error"] = "only ASCII is accepted"; return r; }
++    }
++    map<string, string> f = _pay_fields(s);
++    if (has(f, "error") || _pay_get(f, "00") != "01") { r["error"] = "not a BR Code"; return r; }
++    if (substr(s, len(s) - 8, 4) != "6304" || crc16(substr(s, 0, len(s) - 4)) != upper(substr(s, len(s) - 4, 4))) {
++        r["error"] = "wrong check code: a character was lost or changed";
++        return r;
++    }
++    // the account may be in any of the templates 26 to 51
++    map<string, string> acc = {};
++    for (int id = 26; id <= 51; id++) {
++        map<string, string> t = _pay_fields(_pay_get(f, to_string(id)));
++        if (lower(_pay_get(t, "00")) == "br.gov.bcb.pix") { acc = t; break; }
++    }
++    if (_pay_get(acc, "01") == "" && _pay_get(acc, "25") == "") { r["error"] = "it is not a Pix"; return r; }
++    string v = _pay_get(f, "54");
++    if (v != "") {
++        string[] p = split(v, ".");
++        string dec = len(p) == 2 ? p[1] : "";
++        if (len(p) > 2 || len(dec) > 2 || !_pay_digits(p[0] + dec) || len(v) > 13) { r["error"] = "invalid amount"; return r; }
++        r["amount_cents"] = to_string(to_int("0" + p[0]) * 100 + to_int(pad_end(dec, 2, "0")));
++    }
++    r["key"] = _pay_get(acc, "01");
++    r["url"] = _pay_get(acc, "25");
++    r["info"] = _pay_get(acc, "02");
++    r["name"] = _pay_get(f, "59");
++    r["city"] = _pay_get(f, "60");
++    string txid = _pay_get(_pay_fields(_pay_get(f, "62")), "05");
++    r["txid"] = txid == "***" ? "" : txid;
++    return r;
++}
++
++// ── Boleto ───────────────────────────────────────────────────
++
++fn _pay_mod10(string s) -> string ={
++    int total = 0;
++    int w = 2;
++    for (int i = len(s) - 1; i >= 0; i--) {
++        int v = to_int(substr(s, i, 1)) * w;
++        total = total + v / 10 + v % 10;
++        w = 3 - w;
++    }
++    return to_string((10 - total % 10) % 10);
++}
++
++// Weights 2 to 9 from the right. In a bank boleto the digit is never 0; in a
++// utility or tax bill the remainders 0 and 1 give 0.
++fn _pay_mod11(string s, bool bank) -> string ={
++    int total = 0;
++    int w = 2;
++    for (int i = len(s) - 1; i >= 0; i--) {
++        total = total + to_int(substr(s, i, 1)) * w;
++        w = w == 9 ? 2 : w + 1;
++    }
++    int d = 11 - total % 11;
++    if (d >= 10) { return bank ? "1" : "0"; }
++    return to_string(d);
++}
++
++fn _pay_bill_digit(string kind, string s) -> string ={
++    return kind == "6" || kind == "7" ? _pay_mod10(s) : _pay_mod11(s, false);
++}
++
++fn _pay_days(int y, int m, int d) -> int ={         // since 1970-01-01
++    int yy = m <= 2 ? y - 1 : y;
++    int mm = m <= 2 ? m + 9 : m - 3;
++    int era = yy / 400;
++    int yoe = yy - era * 400;
++    return era * 146097 + yoe * 365 + yoe / 4 - yoe / 100 + (153 * mm + 2) / 5 + d - 1 - 719468;
++}
++
++fn _pay_iso(int days) -> string ={
++    int z = days + 719468;
++    int era = z / 146097;
++    int doe = z - era * 146097;
++    int yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365;
++    int doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
++    int mp = (5 * doy + 2) / 153;
++    int m = mp < 10 ? mp + 3 : mp - 9;
++    int y = yoe + era * 400 + (m <= 2 ? 1 : 0);
++    return pad_start(to_string(y), 4, "0") + "-" + pad_start(to_string(m), 2, "0") + "-" + pad_start(to_string(doy - (153 * mp + 2) / 5 + 1), 2, "0");
++}
++
++fn _pay_day_of(string iso) -> int ={
++    return _pay_days(to_int(substr(iso, 0, 4)), to_int(substr(iso, 5, 2)), to_int(substr(iso, 8, 2)));
++}
++
++// The factor has four digits: it reached 9999 on 2025-02-21 and restarted at
++// 1000. The code does not say which round it is in, so take the date nearest
++// to `today`.
++fn _pay_due(int factor, string today) -> string ={
++    if (factor < 1000) { return ""; }
++    int day = _pay_days(1997, 10, 7) + factor;
++    int now = _pay_day_of(today);
++    while (day + 4500 < now) { day = day + 9000; }
++    return _pay_iso(day);
++}
++
++/// The 44 digit barcode of a typed line, or "" when a check digit is wrong.
++/// Punctuation and spaces are ignored; a barcode comes back as it is.
++pub fn boleto_barcode(string line) -> string ={
++    string d = _pay_only(line, "0123456789");
++    if (_pay_only(line, "0123456789 .-\t\n\r") != line) { return ""; }
++    string code = "";
++    if (len(d) == 44) { code = d; }
++    else if (len(d) == 47 && !starts_with(d, "8")) {
++        if (_pay_mod10(substr(d, 0, 9)) != substr(d, 9, 1)) { return ""; }
++        if (_pay_mod10(substr(d, 10, 10)) != substr(d, 20, 1)) { return ""; }
++        if (_pay_mod10(substr(d, 21, 10)) != substr(d, 31, 1)) { return ""; }
++        code = substr(d, 0, 4) + substr(d, 32, 15) + substr(d, 4, 5) + substr(d, 10, 10) + substr(d, 21, 10);
++    } else if (len(d) == 48 && starts_with(d, "8")) {
++        for (int i = 0; i < 4; i++) {
++            string part = substr(d, i * 12, 11);
++            if (_pay_bill_digit(substr(d, 2, 1), part) != substr(d, i * 12 + 11, 1)) { return ""; }
++            code = code + part;
++        }
++    } else { return ""; }
++    if (starts_with(code, "8")) {
++        if (!contains("6789", substr(code, 2, 1))) { return ""; }
++        return _pay_bill_digit(substr(code, 2, 1), substr(code, 0, 3) + substr(code, 4, 40)) == substr(code, 3, 1) ? code : "";
++    }
++    return _pay_mod11(substr(code, 0, 4) + substr(code, 5, 39), true) == substr(code, 4, 1) ? code : "";
++}
++
++/// The typed line of a barcode, with its usual punctuation; "" if invalid.
++pub fn boleto_line(string barcode) -> string ={
++    string c = boleto_barcode(barcode);
++    if (c == "") { return ""; }
++    if (starts_with(c, "8")) {
++        string[] parts = [];
++        for (int i = 0; i < 4; i++) {
++            string p = substr(c, i * 11, 11);
++            parts.push(p + "-" + _pay_bill_digit(substr(c, 2, 1), p));
++        }
++        return join(parts, " ");
++    }
++    string a = substr(c, 0, 4) + substr(c, 19, 5);
++    string b = substr(c, 24, 10);
++    string e = substr(c, 34, 10);
++    a = a + _pay_mod10(a);
++    b = b + _pay_mod10(b);
++    e = e + _pay_mod10(e);
++    return substr(a, 0, 5) + "." + substr(a, 5, 5) + " " + substr(b, 0, 5) + "." + substr(b, 5, 6) + " "
++         + substr(e, 0, 5) + "." + substr(e, 5, 6) + " " + substr(c, 4, 1) + " " + substr(c, 5, 14);
++}
++
++/// Reads a typed line or barcode. Never throws: `error` is "" when it is good,
++/// and then there are `kind` ("bank" or "bill": utilities and taxes),
++/// `barcode`, `line`, `bank` (its three digits, "" in a bill), `amount_cents`
++/// ("0" when the code has none) and `due` (YYYY-MM-DD, "" when it has none).
++/// `today` (YYYY-MM-DD) settles the round of the four digit date.
++pub fn boleto_read(string text, string today) -> map<string, string> ={
++    map<string, string> r = {"error": "", "kind": "", "barcode": "", "line": "", "bank": "", "amount_cents": "0", "due": ""};
++    if (!is_iso_date(today)) { r["error"] = "today must be YYYY-MM-DD"; return r; }
++    string c = boleto_barcode(text);
++    if (c == "") { r["error"] = "a digit is missing or wrong"; return r; }
++    r["barcode"] = c;
++    r["line"] = boleto_line(c);
++    if (starts_with(c, "8")) {
++        r["kind"] = "bill";
++        // 7 and 9 carry a reference quantity there, not reais
++        if (contains("68", substr(c, 2, 1))) { r["amount_cents"] = to_string(to_int(substr(c, 4, 11))); }
++        return r;
++    }
++    r["kind"] = "bank";
++    r["bank"] = substr(c, 0, 3);
++    r["due"] = _pay_due(to_int(substr(c, 5, 4)), today);
++    r["amount_cents"] = to_string(to_int(substr(c, 9, 10)));
++    return r;
++}
++
++// ── Late payment ─────────────────────────────────────────────
++
++/// Fine plus simple interest, in cents, on an amount `days` overdue. Both rates
++/// in hundredths of a percent: 200 is a 2% fine, 100 is 1% a month (30 days).
++pub fn late_charge(int cents, int days, int fine, int monthly) -> int ={
++    if (days <= 0 || cents <= 0) { return 0; }
++    return (cents * fine + 5000) / 10000 + (cents * monthly * days + 150000) / 300000;
++}
+diff --git a/lib/qr.cryo b/lib/qr.cryo
+new file mode 100644
+index 0000000..ed40b1c
+--- /dev/null
++++ b/lib/qr.cryo
+@@ -0,0 +1,332 @@
++// ============================================================
++//  Cryo Standard Library — QR Code (`@std/qr.cryo`)
++//
++//  Draws a QR Code (ISO/IEC 18004), model 2, versions 1 to 40, byte mode,
++//  error correction level M (15% of the symbol may be damaged). Any UTF-8
++//  text up to 2331 bytes; the smallest version that fits is chosen.
++//
++//  Usage:
++//      import "@std/qr.cryo"
++//      write_file("pix.svg", qr_svg(code, 240));
++//      print(qr_text(code));           // two characters per module
++// ============================================================
++
++// per version, level M: error correction codewords per block, and blocks
++int[] _QR_EC = [10, 16, 26, 18, 24, 16, 18, 22, 22, 26, 30, 22, 22, 24, 24, 28, 28, 26, 26, 26,
++                26, 28, 28, 28, 28, 28, 28, 28, 28, 28, 28, 28, 28, 28, 28, 28, 28, 28, 28, 28];
++int[] _QR_BLOCKS = [1, 1, 1, 2, 2, 4, 4, 4, 5, 5, 5, 8, 9, 9, 10, 10, 11, 13, 14, 16,
++                    17, 17, 18, 20, 21, 23, 25, 26, 28, 29, 31, 33, 35, 37, 38, 40, 43, 45, 47, 49];
++
++// url_encode is the portable way to a character's UTF-8 bytes
++fn _qr_bytes(string s) -> int[] ={
++    int[] out = [];
++    string plain = " !\"#$%&'()*+,-./0123456789:;<=>?@ABCDEFGHIJKLMNOPQRSTUVWXYZ[\\]^_`abcdefghijklmnopqrstuvwxyz{|}~";
++    for (string c in chars(s)) {
++        int i = find(plain, c);
++        if (i >= 0) { out.push(i + 32); continue; }
++        string e = upper(url_encode(c));
++        for (int k = 0; k + 2 < len(e); k = k + 3) {
++            out.push(find("0123456789ABCDEF", substr(e, k + 1, 1)) * 16 + find("0123456789ABCDEF", substr(e, k + 2, 1)));
++        }
++    }
++    return out;
++}
++
++// codewords of a version, data and error correction together
++fn _qr_total(int v) -> int ={
++    int bits = (16 * v + 128) * v + 64;
++    if (v >= 2) {
++        int n = v / 7 + 2;
++        bits = bits - ((25 * n - 10) * n - 55);
++        if (v >= 7) { bits = bits - 36; }
++    }
++    return bits / 8;
++}
++
++// product in GF(2^8) modulo x^8 + x^4 + x^3 + x^2 + 1
++fn _qr_mul(int x, int y) -> int ={
++    int z = 0;
++    for (int i = 7; i >= 0; i--) {
++        z = z << 1;
++        if (z > 255) { z = z ^ 285; }
++        if (((y >> i) & 1) == 1) { z = z ^ x; }
++    }
++    return z;
++}
++
++// data -> data and error correction, in blocks, interleaved
++fn _qr_protect(int[] data, int v) -> int[] ={
++    int blocks = _QR_BLOCKS[v - 1];
++    int ec = _QR_EC[v - 1];
++    int total = _qr_total(v);
++    int short_blocks = blocks - total % blocks;
++    int short_len = total / blocks - ec;
++
++    int[] gen = [];
++    for (int i = 0; i < ec; i++) { gen.push(i == ec - 1 ? 1 : 0); }
++    int root = 1;
++    for (int i = 0; i < ec; i++) {
++        for (int j = 0; j < ec; j++) {
++            gen[j] = _qr_mul(gen[j], root);
++            if (j + 1 < ec) { gen[j] = gen[j] ^ gen[j + 1]; }
++        }
++        root = _qr_mul(root, 2);
++    }
++
++    int[] fixes = [];               // block after block
++    int at = 0;
++    for (int b = 0; b < blocks; b++) {
++        int size = b < short_blocks ? short_len : short_len + 1;
++        int[] rem = [];
++        for (int i = 0; i < ec; i++) { rem.push(0); }
++        for (int i = 0; i < size; i++) {
++            int lead = data[at + i] ^ rem[0];
++            for (int j = 0; j < ec; j++) {
++                rem[j] = (j + 1 < ec ? rem[j + 1] : 0) ^ _qr_mul(gen[j], lead);
++            }
++        }
++        for (int i = 0; i < ec; i++) { fixes.push(rem[i]); }
++        at = at + size;
++    }
++
++    int[] out = [];
++    for (int i = 0; i <= short_len; i++) {
++        for (int b = 0; b < blocks; b++) {
++            bool longer = b >= short_blocks;
++            if (i == short_len && !longer) { continue; }
++            out.push(data[b * short_len + (longer ? b - short_blocks : 0) + i]);
++        }
++    }
++    for (int i = 0; i < ec; i++) {
++        for (int b = 0; b < blocks; b++) { out.push(fixes[b * ec + i]); }
++    }
++    return out;
++}
++
++// m holds 0 or 1 per module; fixed marks what the mask must not touch
++fn _qr_put(int[] m, int[] fixed, int size, int x, int y, bool dark) ={
++    if (x < 0 || y < 0 || x >= size || y >= size) { return; }
++    m[y * size + x] = dark ? 1 : 0;
++    fixed[y * size + x] = 1;
++}
++
++fn _qr_ring(int dx, int dy) -> int ={
++    int a = abs(dx);
++    int b = abs(dy);
++    return a > b ? a : b;
++}
++
++fn _qr_format(int[] m, int[] fixed, int size, int mask) ={
++    int rem = mask;                 // level M is 00
++    for (int i = 0; i < 10; i++) { rem = (rem << 1) ^ ((rem >> 9) * 1335); }
++    int bits = ((mask << 10) | rem) ^ 21522;
++    for (int i = 0; i < 15; i++) {
++        bool on = ((bits >> i) & 1) == 1;
++        int a = i < 6 ? i : (i < 8 ? i + 1 : (i == 8 ? 7 : 14 - i));
++        if (i < 8) {
++            _qr_put(m, fixed, size, 8, a, on);
++            _qr_put(m, fixed, size, size - 1 - i, 8, on);
++        } else {
++            _qr_put(m, fixed, size, a, 8, on);
++            _qr_put(m, fixed, size, 8, size - 15 + i, on);
++        }
++    }
++    _qr_put(m, fixed, size, 8, size - 8, true);
++}
++
++fn _qr_patterns(int[] m, int[] fixed, int size, int v) ={
++    for (int i = 0; i < size; i++) {
++        _qr_put(m, fixed, size, 6, i, i % 2 == 0);
++        _qr_put(m, fixed, size, i, 6, i % 2 == 0);
++    }
++    for (int dy = -4; dy <= 4; dy++) {
++        for (int dx = -4; dx <= 4; dx++) {
++            int d = _qr_ring(dx, dy);
++            bool dark = d != 2 && d != 4;
++            _qr_put(m, fixed, size, 3 + dx, 3 + dy, dark);
++            _qr_put(m, fixed, size, size - 4 + dx, 3 + dy, dark);
++            _qr_put(m, fixed, size, 3 + dx, size - 4 + dy, dark);
++        }
++    }
++    if (v >= 2) {
++        int n = v / 7 + 2;
++        int step = v == 32 ? 26 : (v * 4 + n * 2 + 1) / (n * 2 - 2) * 2;
++        int[] pos = [6];
++        for (int i = n - 2; i >= 0; i--) { pos.push(size - 7 - i * step); }
++        for (int i = 0; i < n; i++) {
++            for (int j = 0; j < n; j++) {
++                if (i == 0 && j == 0 || i == 0 && j == n - 1 || i == n - 1 && j == 0) { continue; }
++                for (int dy = -2; dy <= 2; dy++) {
++                    for (int dx = -2; dx <= 2; dx++) {
++                        _qr_put(m, fixed, size, pos[i] + dx, pos[j] + dy, _qr_ring(dx, dy) != 1);
++                    }
++                }
++            }
++        }
++    }
++    if (v >= 7) {
++        int rem = v;
++        for (int i = 0; i < 12; i++) { rem = (rem << 1) ^ ((rem >> 11) * 7973); }
++        int bits = (v << 12) | rem;
++        for (int i = 0; i < 18; i++) {
++            bool on = ((bits >> i) & 1) == 1;
++            _qr_put(m, fixed, size, size - 11 + i % 3, i / 3, on);
++            _qr_put(m, fixed, size, i / 3, size - 11 + i % 3, on);
++        }
++    }
++    _qr_format(m, fixed, size, 0);  // reserves the place; the mask comes later
++}
++
++fn _qr_masked(int mask, int x, int y) -> bool ={
++    if (mask == 0) { return (x + y) % 2 == 0; }
++    if (mask == 1) { return y % 2 == 0; }
++    if (mask == 2) { return x % 3 == 0; }
++    if (mask == 3) { return (x + y) % 3 == 0; }
++    if (mask == 4) { return (x / 3 + y / 2) % 2 == 0; }
++    if (mask == 5) { return x * y % 2 + x * y % 3 == 0; }
++    if (mask == 6) { return (x * y % 2 + x * y % 3) % 2 == 0; }
++    return ((x + y) % 2 + x * y % 3) % 2 == 0;
++}
++
++// Penalty of one line of modules: long runs, and shapes that look like a
++// finder (1011101 with four light modules on one side).
++fn _qr_line(int[] m, int start, int step, int size) -> int ={
++    int score = 0;
++    int run = 0;
++    int last = -1;
++    int window = 0;
++    for (int i = 0; i < size; i++) {
++        int c = m[start + i * step];
++        if (c == last) {
++            run++;
++            if (run == 5) { score = score + 3; }
++            else if (run > 5) { score++; }
++        } else { run = 1; last = c; }
++        window = ((window << 1) | c) & 2047;
++        if (i >= 10 && (window == 1488 || window == 93)) { score = score + 40; }
++    }
++    return score;
++}
++
++fn _qr_penalty(int[] m, int size) -> int ={
++    int score = 0;
++    int dark = 0;
++    for (int i = 0; i < size; i++) {
++        score = score + _qr_line(m, i * size, 1, size) + _qr_line(m, i, size, size);
++    }
++    for (int y = 0; y < size; y++) {
++        for (int x = 0; x < size; x++) {
++            int c = m[y * size + x];
++            dark = dark + c;
++            if (x + 1 < size && y + 1 < size && c == m[y * size + x + 1]
++                && c == m[(y + 1) * size + x] && c == m[(y + 1) * size + x + 1]) { score = score + 3; }
++        }
++    }
++    int off = abs(dark * 20 - size * size * 10);
++    return score + off / (size * size) * 10;
++}
++
++/// The symbol as rows of "0" (light) and "1" (dark), without the quiet zone:
++/// whoever draws it must leave four light modules on each side. Throws when
++/// the text is longer than 2331 bytes.
++pub fn qr_matrix(string text) -> string[] ={
++    int[] bytes = _qr_bytes(text);
++    int v = 1;
++    int room = 0;
++    while (true) {
++        if (v > 40) { throw("qr: the text is longer than 2331 bytes"); }
++        room = _qr_total(v) - _QR_EC[v - 1] * _QR_BLOCKS[v - 1];
++        if (len(bytes) * 8 + (v < 10 ? 12 : 20) <= room * 8) { break; }
++        v++;
++    }
++
++    // mode 0100, the length, the bytes and a 0000 terminator: always whole bytes
++    int[] data = [];
++    int n = len(bytes);
++    int carry = n & 15;             // the pending half byte
++    if (v >= 10) { data.push(64 | (n >> 12)); data.push((n >> 4) & 255); }
++    else { data.push(64 | (n >> 4)); }
++    for (int b in bytes) { data.push((carry << 4) | (b >> 4)); carry = b & 15; }
++    data.push(carry << 4);
++    for (int i = 0; len(data) < room; i++) { data.push(i % 2 == 0 ? 236 : 17); }
++
++    int size = v * 4 + 17;
++    int[] m = [];
++    int[] fixed = [];
++    for (int i = 0; i < size * size; i++) { m.push(0); fixed.push(0); }
++    _qr_patterns(m, fixed, size, v);
++
++    // zigzag from the bottom right corner, two columns at a time
++    int[] words = _qr_protect(data, v);
++    int bit = 0;
++    int right = size - 1;
++    bool up = true;
++    while (right >= 1) {
++        if (right == 6) { right = 5; }
++        for (int k = 0; k < size; k++) {
++            int y = up ? size - 1 - k : k;
++            for (int j = 0; j < 2; j++) {
++                int p = y * size + right - j;
++                if (fixed[p] == 0 && bit < len(words) * 8) {
++                    m[p] = (words[bit / 8] >> (7 - bit % 8)) & 1;
++                    bit++;
++                }
++            }
++        }
++        up = !up;
++        right = right - 2;
++    }
++
++    int[] best = m;
++    int least = -1;
++    for (int mask = 0; mask < 8; mask++) {
++        int[] t = [];
++        for (int y = 0; y < size; y++) {
++            for (int x = 0; x < size; x++) {
++                int p = y * size + x;
++                t.push(fixed[p] == 0 && _qr_masked(mask, x, y) ? 1 - m[p] : m[p]);
++            }
++        }
++        _qr_format(t, fixed, size, mask);
++        int score = _qr_penalty(t, size);
++        if (least < 0 || score < least) { least = score; best = t; }
++    }
++
++    string[] rows = [];
++    for (int y = 0; y < size; y++) {
++        string[] row = [];
++        for (int x = 0; x < size; x++) { row.push(to_string(best[y * size + x])); }
++        rows.push(join(row, ""));
++    }
++    return rows;
++}
++
++/// A standalone SVG, `pixels` wide, black on white with the quiet zone.
++pub fn qr_svg(string text, int pixels) -> string ={
++    string[] rows = qr_matrix(text);
++    int side = len(rows) + 8;
++    string[] path = [];
++    for (int y = 0; y < len(rows); y++) {
++        int x = 0;
++        while (x < len(rows)) {
++            int run = 0;
++            while (x + run < len(rows) && substr(rows[y], x + run, 1) == "1") { run++; }
++            if (run > 0) { path.push("M" + to_string(x + 4) + " " + to_string(y + 4) + "h" + to_string(run) + "v1h-" + to_string(run) + "z"); }
++            x = x + run + 1;
++        }
++    }
++    string w = to_string(pixels);
++    string s = to_string(side);
++    return "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"" + w + "\" height=\"" + w + "\" viewBox=\"0 0 " + s + " " + s
++         + "\" shape-rendering=\"crispEdges\"><path fill=\"#fff\" d=\"M0 0h" + s + "v" + s + "H0z\"/><path d=\"" + join(path, "") + "\"/></svg>";
++}
++
++/// For a terminal: two characters per module, blocks for the light ones, so it
++/// reads on a dark background.
++pub fn qr_text(string text) -> string ={
++    string[] rows = qr_matrix(text);
++    string blank = repeat("██", len(rows) + 4);
++    string out = blank + "\n" + blank + "\n";
++    for (string r in rows) { out = out + "████" + replace(replace(r, "1", "  "), "0", "██") + "████\n"; }
++    return out + blank + "\n" + blank;
++}
+diff --git a/lib/tests/std_payments_test.cryo b/lib/tests/std_payments_test.cryo
+new file mode 100644
+index 0000000..237855b
+--- /dev/null
++++ b/lib/tests/std_payments_test.cryo
+@@ -0,0 +1,90 @@
++// python burnout/cryoc.py test cryo/lib/tests/ --backend pyro|go|node|python
++import "@std/testing.cryo"
++import "@std/payments.cryo"
++import "@std/qr.cryo"
++
++// The example of the Central Bank's manual of standards, checksum included.
++const string MANUAL = "00020126580014br.gov.bcb.pix0136123e4567-e12b-12d1-a456-4266554400005204000053039865802BR5913Fulano de Tal6008BRASILIA62070503***63041D3D"
++const string LINE = "00190.50095 40144.816069 06809.350314 3 37370000000100"
++
++fn refused(string key, string name, int cents, string txid) -> bool ={
++    try { pix_code(key, name, "Recife", cents, txid, ""); } catch (string e) { return starts_with(e, "pix: "); }
++    return false;
++}
++
++test fn pix_static_code() ={
++    assert_eq(crc16("123456789"), "29B1", "the check value of CRC-16/CCITT-FALSE");
++    assert_eq(pix_code("123E4567-e12b-12d1-a456-426655440000", "Fulano de Tal", "BRASILIA", 0, "", ""), MANUAL, "manual");
++    string code = pix_code("529.982.247-25", "José & Filhos Indústria Mecânica", "São José dos Campos", 1234567, "NF12p1", "Parcela 1/3 ç");
++    map<string, string> r = pix_read(code);
++    assert_eq(r["error"], "", "reads what it writes");
++    assert_eq(r["key"] + "|" + r["name"] + "|" + r["city"], "52998224725|Jose & Filhos Industria M|Sao Jose dos Ca", "folded and cut");
++    assert_eq(r["amount_cents"] + "|" + r["txid"] + "|" + r["info"], "1234567|NF12p1|Parcela 1/3 c", "amount, txid, info");
++    assert_true(contains(code, "540812345.67"), "amount with two decimals");
++    assert_true(contains(pix_code("a@b.com", "A", "B", 5, "", ""), "54040.05"), "cents alone");
++    assert_true(len(pix_code(repeat("a", 60) + "@example.com", "A", "B", 5, "", repeat("x", 200))) > 0, "info cut to what fits");
++    assert_true(refused("123", "A", 0, "") && refused("a@b.com", "", 0, "") && refused("a@b.com", "A", -1, ""), "refusals");
++    assert_true(refused("a@b.com", "A", 0, "NF-1") && refused("a@b.com", "A", 0, repeat("a", 26)), "txid");
++}
++
++test fn pix_reads_and_refuses() ={
++    map<string, string> d = pix_read(pix_code_url("https://pix.example.com/v2/9d36b84f", "Fulano", "Recife"));
++    assert_eq(d["error"] + d["url"] + d["key"], "pix.example.com/v2/9d36b84f", "dynamic");
++    assert_eq(pix_read(" " + MANUAL + "\n")["txid"], "", "*** is no txid");
++    assert_true(pix_read(replace(MANUAL, "Fulano", "Fulana"))["error"] != "", "a changed letter");
++    for (string bad in ["", "00020126", MANUAL + "0", substr(MANUAL, 0, 100), repeat("9", 200), repeat("ç", 100)]) {
++        assert_true(pix_read(bad)["error"] != "", "bad code " + bad);
++    }
++}
++
++test fn pix_keys() ={
++    assert_eq(pix_key("+55 (81) 98765-4321"), "+5581987654321", "phone");
++    assert_eq(pix_key("12.abc.345/01DE-35"), "12ABC34501DE35", "alphanumeric cnpj");
++    assert_eq(pix_key(" Financeiro@Acme.com.br "), "financeiro@acme.com.br", "email");
++    assert_eq(pix_key_type("52998224725"), "cpf", "cpf");
++    assert_eq(pix_key("(81) 98765-4321") + pix_key("") + pix_key("+1 212 555 0100") + pix_key("529.982.247-26"), "", "no key");
++}
++
++test fn boleto_lines() ={
++    map<string, string> b = boleto_read(LINE, "2007-12-01");
++    assert_eq(b["error"] + b["barcode"], "00193373700000001000500940144816060680935031", "typed line to barcode");
++    assert_eq(b["bank"] + " " + b["due"] + " " + b["amount_cents"] + " " + b["kind"], "001 2007-12-31 100 bank", "fields");
++    assert_eq(boleto_line(b["barcode"]), LINE, "and back");
++    assert_eq(boleto_read(LINE, "2026-12-27")["due"], "2032-08-21", "the date factor restarted in 2025");
++    // one digit changed anywhere is caught
++    string d = replace(replace(LINE, ".", ""), " ", "");
++    for (int i = 0; i < 47; i++) {
++        string other = substr(d, i, 1) == "7" ? "1" : "7";
++        assert_eq(boleto_barcode(substr(d, 0, i) + other + substr(d, i + 1, 47)), "", "digit " + to_string(i));
++    }
++    // a utility bill: 48 digits, modulo 10
++    string bill = "";
++    string body = "4600000153200971002012345678901234567890" ;
++    for (string dv in chars("0123456789")) {
++        string c = substr("836", 0, 3) + dv + body;
++        if (boleto_barcode(c) != "") { bill = c; }
++    }
++    map<string, string> u = boleto_read(boleto_line(bill), "2026-12-27");
++    assert_eq(u["error"] + u["kind"] + u["barcode"], "bill" + bill, "bill, there and back");
++    assert_eq(u["amount_cents"] + u["due"], "46000001532", "amount, no due date");
++    assert_true(boleto_read("abc", "2026-12-27")["error"] != "" && boleto_read(LINE, "hoje")["error"] != "", "junk");
++}
++
++test fn late_charges() ={
++    assert_eq(late_charge(10000, 30, 200, 100), 300, "2% and 1% a month");
++    assert_eq(late_charge(10000, 1, 200, 100), 203, "one day");
++    assert_eq(late_charge(10000, 0, 200, 100) + late_charge(0, 9, 200, 100), 0, "not overdue");
++}
++
++test fn qr_symbols() ={
++    // compared module by module with another encoder
++    assert_eq(sha256(join(qr_matrix("CRYO"), "")), "98eb1fd16eacf3a7d88b428758e111b3dd85cbeb4a6ddcda203215038e3c99ef", "version 1");
++    assert_eq(sha256(join(qr_matrix(MANUAL), "")), "17c7a52a52781358b6047153c8187bba316aaf63e0b07ae4ab98b714b5e74c66", "a Pix code");
++    assert_eq(len(qr_matrix("ação €")), 21, "UTF-8 bytes");
++    assert_eq(len(qr_matrix(repeat("x", 14))) + len(qr_matrix(repeat("x", 15))), 46, "smallest that fits");
++    assert_true(starts_with(qr_svg("x", 200), "<svg xmlns=") && contains(qr_svg("x", 200), "viewBox=\"0 0 29 29\""), "svg");
++    assert_eq(len(split(qr_text("x"), "\n")), 25, "terminal");
++    bool too_long = false;
++    try { qr_matrix(repeat("x", 2332)); } catch (string e) { too_long = contains(e, "2331"); }
++    assert_true(too_long, "too long");
++}
 -- 
 2.43.0
 

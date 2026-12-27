@@ -34,6 +34,8 @@ Documentação técnica:
 | **BI & Relatórios** | interno | Painel analítico executivo, índice OTIF de pontualidade de pedidos, ranking de refugos/perdas financeiras, desempenho de postos e exportações analíticas em CSV |
 | **Coleta Automática & IoT** | interno | Contadores de pulsos de CLP, telemetria de sensores (temperatura/pressão), intertravamento com parada automática e apontamento automático no chão de fábrica |
 | **Histórico & Arquivo** | interno | Arquivamento histórico e congelamento de OPs finalizadas (`tblFinOrder`, `tblFinStep`), purga periódica por retenção em dias, restauração reversível para auditoria e alta performance operacional contínua |
+| **NF-e** | interno | Emissão da NF-e 4.00 por pedido ou avulsa, com regras fiscais cadastradas, assinatura A1, cancelamento, carta de correção, inutilização e DANFE |
+| **Financeiro** | interno | Contas a receber (criadas pela NF-e ou à mão) e a pagar, cobrança por Pix com QR Code, leitura de boleto, baixa parcial, estorno, multa e juros |
 | **Landing & Prompt** | servidor web | Showcase completo de engenharia das 10 fases e console interativo com processamento de prompt em linguagem natural para agentes LLM e operadores (`POST /api/prompt`) |
 | **Qualidade** | **plugin externo** | Não conformidades manuais e automáticas (refugo acima do limite) — processo próprio, sem recompilar o núcleo |
 | **Compras** | **plugin externo** | Gestão de fornecedores, pedidos de compra, recebimento com entrada automática no estoque do EMP e reação a faltas de estoque — processo próprio |
@@ -57,6 +59,7 @@ recusar apontamento naquele posto. Nenhum dos dois importa o outro.
 | ![Clientes](docs/screenshots/16-clientes.png) **Clientes** (Cadastros) — com os pedidos em aberto de cada um | ![Endereços e posições](docs/screenshots/17-estoque-posicoes.png) **Endereços e posições** — transferência e saldo por endereço |
 | ![Reposição](docs/screenshots/18-estoque-reposicao.png) **Reposição** — regras mín./máx. e sugestões com *Criar OP* | ![Produto no estoque](docs/screenshots/19-estoque-produto.png) **Produto** — saldo por endereço, faixa de reposição, movimentos |
 | ![OEE](docs/screenshots/20-oee.png) **OEE** — linha e postos, linha do tempo de estados e OEE por hora | ![OEE no tablet escuro](docs/screenshots/21-oee-24h-tablet-escuro.png) **OEE 24 h** — tablet em pé, modo escuro |
+| ![Financeiro](docs/screenshots/22-financeiro-pix.png) **Financeiro** — cobrança por Pix com multa e juros do dia, contas a receber e a pagar | |
 
 ### Terminal do operador
 
@@ -161,6 +164,42 @@ Tudo fica num banco SQLite, `dados\emp.db` (cada plugin tem o seu:
 - **Trilha de auditoria**: `GET /api/sistema/auditoria?n=100&antes=<id>` (só admin).
 - **Disco cheio**: a operação é recusada com erro 500 e nada dela fica pela metade.
 
+### Cifrar os dados
+
+Sem chave, quem copiar o arquivo `emp.db` (ou uma cópia de segurança) lê clientes,
+notas e contas. Para cifrar tudo o que o EMP grava:
+
+```powershell
+.\build\emp.exe --gerar-chave          # escreve uma chave de 64 caracteres
+$env:ERP_CHAVE="<a chave>"              # ou ERP_CHAVE_ARQUIVO=<arquivo com a chave>
+.\build\emp.exe
+```
+
+- **Guarde a chave fora da máquina. Se ela se perder, os dados se perdem**: não há
+  recuperação. Deixá-la na mesma pasta do banco anula a proteção.
+- Na primeira subida com a chave, o banco que já existe é convertido. Faça uma cópia antes
+  e não desligue no meio (50 mil registros levam poucos segundos).
+- O que ficou de antes continua legível: `.json` antigos, `auditoria\*.log` e cópias
+  anteriores à chave. O EMP lista esses arquivos ao subir; guarde ou apague você.
+- **Trocar a chave**: suba uma vez com a nova em `ERP_CHAVE` e a anterior em
+  `ERP_CHAVE_ANTIGA`. Cópias de segurança antigas continuam pedindo a chave antiga.
+- Não há volta para o banco aberto. Os plugins leem as mesmas variáveis: defina-as para eles também.
+- Senhas não dependem disso: o EMP nunca as guarda, só um hash (PBKDF2-SHA256).
+- A cifra protege o arquivo, não a rede: ver o aviso sobre HTTPS em *Usuários e acesso*.
+
+### Financeiro
+
+1. Em **Financeiro → Cobrança**, informe a chave Pix, o nome e a cidade de quem recebe e,
+   se cobrar, a multa e os juros ao mês.
+2. Notas autorizadas **em produção** viram contas a receber sozinhas, uma por parcela. O
+   resto entra em **Lançar título**; em contas a pagar, cole a linha digitável do boleto.
+3. **Cobrar por Pix** mostra o QR Code e o código para enviar, já com multa e juros do dia.
+4. O dinheiro vai direto para a sua conta e o EMP **não consulta o banco**: confira no extrato
+   (o identificador da transação traz o número do título) e dê a baixa. Antes de usar com
+   clientes, pague um Pix de valor baixo para você mesmo.
+
+O EMP lê boletos, mas não os emite: isso exige convênio com o banco.
+
 ### Nota fiscal eletrônica
 
 1. Defina o certificado A1 antes de subir o EMP: `NFE_CERT` (caminho do `.pfx`) e `NFE_SENHA`.
@@ -193,6 +232,8 @@ lugar à CBS): sem isso o EMP não emite.
 | `ERP_DADOS` | `dados` | Diretório de dados: banco em `emp.db`, cópias em `backup/` |
 | `ERP_PLUGINS` | `plugins` | Diretório dos manifestos `*.plugin` |
 | `ERP_TOKENS` | vazio | Tokens de integração: `token:usuario:perfil,...` ou `sha256:<hash>:usuario:perfil,...`. Sem tokens **e** sem usuários = **modo dev**, sem autenticação |
+| `ERP_CHAVE` / `ERP_CHAVE_ARQUIVO` | vazio | Chave que cifra os dados (64 dígitos hexadecimais), ou o arquivo que a contém. Vazio = banco aberto |
+| `ERP_CHAVE_ANTIGA` | vazio | A chave anterior, só na subida em que se troca |
 | `NFE_CERT` / `NFE_SENHA` | vazio | Certificado A1 (`.pfx`) e a senha dele |
 | `NFE_CA` | vazio | `.pem` com autoridades certificadoras adicionais (ICP-Brasil) |
 | `ERP_SESSAO_HORAS` | `12` | Validade da sessão sem uso, em horas |
@@ -202,7 +243,7 @@ lugar à CBS): sem isso o EMP não emite.
 | `QUALIDADE_PORTA` / `QUALIDADE_LIMITE` | `8091` / `5` | Plugin de qualidade |
 | `COMPRAS_PORTA` | `8092` | Plugin de compras |
 
-Perfis disponíveis: `admin`, `pcp`, `comercial`, `fiscal`, `operador`, `almoxarife`, `manutencao`, `qualidade`, `consulta`.
+Perfis disponíveis: `admin`, `pcp`, `comercial`, `fiscal`, `financeiro`, `diretoria`, `operador`, `almoxarife`, `manutencao`, `qualidade`, `consulta`.
 
 ---
 
@@ -256,6 +297,7 @@ curl -X POST http://127.0.0.1:8088/api/prompt -d "prompt=status+fabrica"
 | `/api/relatorios` | `GET /kpis`, `GET /pedidos_otif`, `GET /postos`, `GET /refugos`, `GET /exportar?tipo=` |
 | `/api/coleta` | `GET/POST /dispositivos`, `POST /pulso`, `POST /telemetria`, `POST /heartbeat`, `GET /status` |
 | `/api/arquivamento` | `GET/POST /ordens`, `GET /ordem?id=`, `POST /op?id=`, `POST /lote?dias=`, `POST /desarquivar?id=`, `GET /resumo`, `GET/POST /config` |
+| `/api/financeiro` | `GET/POST /titulos[?tipo=&todos=1]`, `GET /resumo`, `GET /pix?id=`, `GET /boleto?linha=`, `POST /baixar?id=`, `POST /estornar?id=&baixa=`, `POST /cancelar?id=`, `GET/POST /config` |
 | `/api/prompt` *(8088)* | `POST /api/prompt` (interpretação cognitiva), `GET /api/saude` |
 | `/api/qualidade` *(plugin)* | `GET/POST /ncs` |
 | `/api/compras` *(plugin)* | `GET/POST /fornecedores`, `GET/POST /pedidos`, `POST /pedidos/receber?id=`, `POST /pedidos/cancelar?id=`, `GET /sugestoes` |
@@ -264,7 +306,7 @@ curl -X POST http://127.0.0.1:8088/api/prompt -d "prompt=status+fabrica"
 
 ## Testes e Verificação
 
-### 1. Testes Unitários Nativos em Cryo (125 testes)
+### 1. Testes Unitários Nativos em Cryo (142 testes)
 Compilados e executados via `cryoc test`:
 ```bash
 python ../Burnout/cryoc.py tests/test_nucleo.cryo --backend pyro --run
@@ -284,6 +326,8 @@ python ../Burnout/cryoc.py test tests/test_arquivamento.cryo --backend pyro
 python ../Burnout/cryoc.py test tests/test_integracao.cryo --backend pyro
 python ../Burnout/cryoc.py test tests/test_usuarios.cryo --backend pyro
 python ../Burnout/cryoc.py test tests/test_persist.cryo --backend pyro
+python ../Burnout/cryoc.py test tests/test_nfe.cryo --backend pyro
+python ../Burnout/cryoc.py test tests/test_financeiro.cryo --backend pyro
 ```
 
 ### 2. Testes de Integração HTTP da Landing Page (11 testes)

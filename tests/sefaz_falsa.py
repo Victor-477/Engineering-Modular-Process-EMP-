@@ -225,7 +225,7 @@ def main():
     srv, amb = sobe_sefaz(tmp)
 
     porta = 18000 + os.getpid() % 2000
-    amb.update(ERP_PORTA=str(porta), ERP_DADOS=p('dados'), ERP_PLUGINS=p('nada'), ERP_TOKENS='adm:ana:admin,com:rui:comercial')
+    amb.update(ERP_PORTA=str(porta), ERP_DADOS=p('dados'), ERP_PLUGINS=p('nada'), ERP_TOKENS='adm:ana:admin,com:rui:comercial', ERP_CHAVE='5a' * 32)
     log = open(p('log'), 'w')
     proc = [None]
     def sobe():
@@ -367,6 +367,28 @@ def main():
         post('/api/nfe/regras', operacao='venda', uf='SP', cfop='5101', icms_cst='101', sn_credito='2.33', pis_cst='49', cofins_cst='49')
         e = emite(cliente='SP1', itens='EIXO:2'); post('/api/nfe/transmitir?id=' + e['id']); e = espera(e['id'], 'AUTORIZADA')
         ok('Simples autorizada', e['status'] == 'AUTORIZADA', e)
+
+        # nota de produção vira contas a receber; a de homologação, não
+        ok('homologação não gera título', api('GET', '/api/financeiro/titulos?todos=1')[1] == [])
+        post('/api/nfe/config', **dict(emit, crt='1', ambiente='1', proximo=1))
+        post('/api/financeiro/config', chave='+55 11 98765-4321', nome='Metalúrgica Teste', cidade='São Paulo')
+        e = emite(cliente='SP1', itens='EIXO:7', prazos='30/60/90'); post('/api/nfe/transmitir?id=' + e['id']); e = espera(e['id'], 'AUTORIZADA')
+        dups = etree.fromstring(api('GET', '/api/nfe/xml?id=' + e['id'], cru=True)[1].encode()).findall('.//{*}dup')
+        tit = [v['titulo'] for v in api('GET', '/api/financeiro/titulos')[1]]
+        ok('um título por duplicata, com valor e vencimento do XML', len(tit) == 3 and [(x['vencimento'], x['valor']) for x in tit] == [(tag(d, 'dVenc'), round(float(tag(d, 'vDup')) * 100)) for d in dups], (e, tit))
+        ok('os títulos somam a nota', sum(x['valor'] for x in tit) == e['valor'] and tit[0]['pessoa'] == 'SP1' and tit[0]['nota'] == e['id'], tit)
+        ok('cobrança por Pix', 'br.gov.bcb.pix' in api('GET', '/api/financeiro/pix?id=1')[1].get('codigo', ''))
+        v = emite(cliente='SP1', itens='EIXO:1', pagamento='17'); post('/api/nfe/transmitir?id=' + v['id']); espera(v['id'], 'AUTORIZADA')
+        tit = [x['titulo'] for x in api('GET', '/api/financeiro/titulos')[1]]
+        ok('à vista é um título só', len(tit) == 4 and tit[3]['valor'] == v['valor'], tit)
+        post('/api/nfe/cancelar?id=' + e['id'], motivo='Preenchimento incorreto dos dados'); espera(e['id'], 'CANCELADA')
+        tit = [x['titulo']['status'] for x in api('GET', '/api/financeiro/titulos')[1]]
+        ok('nota cancelada cancela os títulos', tit == ['CANCELADO'] * 3 + ['ABERTO'], tit)
+
+        # o que está no disco não mostra ninguém
+        cru = b''.join(open(os.path.join(r, f), 'rb').read() for r, _, fs in os.walk(p('dados')) for f in fs)
+        achou = [x for x in ('Metalúrgica', 'SP1', 'Rápido', '33000167000101', 's3nha', '5511987654321', '<infNFe', 'EIXO') if x.encode() in cru]
+        ok('dados cifrados em repouso', len(cru) > 100000 and not achou, achou)
         print(open(p('log')).read()[-1500:] if falhas else '', end='')
     finally:
         proc[0].kill(); srv.shutdown(); shutil.rmtree(tmp, ignore_errors=True)

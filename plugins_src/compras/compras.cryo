@@ -256,6 +256,7 @@ if (len(porta) == 0) { porta = "8092"; }
 
 if (!is_dir("dados")) { make_dir("dados"); }
 if (!is_dir(_dir)) { make_dir(_dir); }
+db::chave_do_ambiente();
 db::abrir(_dir + "/compras.db");
 _carregar();
 db::confirmar();

@@ -105,7 +105,7 @@ recomendação é **um arquivo SQLite por cliente (tenant)** + um banco de contr
 | F4 | Hash de senha | 💭 Login dos usuários | `password_hash(s)` / `password_verify(s, hash)` (Argon2id ou bcrypt; PBKDF2 aceitável) | **P0** |
 | F5 | Comparação em tempo constante | 💭 Verificar tokens | `constant_time_eq(a, b)` | P1 |
 | F6 | UUID | 💭 IDs públicos em SaaS | `uuid_v4()`, `uuid_v7()` | P1 |
-| F7 | Criptografia simétrica | 💭 Guardar certificados A1 e segredos de cada cliente cifrados (LGPD) | `aes_gcm_encrypt(key, nonce, data, aad)` / `decrypt` | P1 |
+| F7 | Criptografia simétrica | ✅ *Existe (`aes_gcm_encrypt`/`aes_gcm_decrypt`); o EMP 0.6 cifra o banco com ela.* 💭 Guardar certificados A1 e segredos de cada cliente cifrados (LGPD) | `aes_gcm_encrypt(key, nonce, data, aad)` / `decrypt` | P1 |
 | F8 | **Assinatura RSA** | 💭 XML-DSig da NF-e | `rsa_sign(private_key, data, "SHA1"\|"SHA256")`, `rsa_verify` | P1 (NF-e) |
 | F9 | **Certificado A1 (.pfx / PKCS#12)** | 💭 Todo emissor de NF-e usa | `pkcs12_load(bytes, senha) -> {key, cert, chain}`; ler validade, titular, CNPJ do certificado; exportar cert em base64 (vai no XML) | P1 (NF-e) |
 | F10 | Proteção de chave mestra no Windows | 💭 Não deixar a chave de cifragem em texto no disco | `dpapi_protect/unprotect` (Windows) / keyring (Linux) | P2 |

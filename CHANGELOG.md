@@ -2,6 +2,25 @@
 
 ## Não lançado
 
+### Novo — Financeiro e dados cifrados (v0.6.0)
+- **Módulo Financeiro**: contas a receber e a pagar, baixa parcial, estorno, cancelamento
+  com motivo, multa e juros por atraso, resumo do mês e CSV. Tela **Financeiro** e perfil
+  `financeiro`.
+- **Cobrança por Pix**: código copia e cola e QR Code com o valor do dia. O EMP não fala
+  com o banco: a baixa é manual, conferida no extrato.
+- **Boleto a pagar**: a linha digitável preenche valor e vencimento e acusa dígito errado.
+- **NF-e autorizada em produção gera os títulos**, um por parcela, iguais às duplicatas do
+  XML; cancelar a nota cancela os títulos em aberto e avisa se algum já foi pago.
+- **Dados cifrados em repouso** com `ERP_CHAVE` (AES-256-GCM): clientes, notas, contas,
+  usuários, auditoria e cópias de segurança. Bancos existentes são convertidos na primeira
+  subida; a chave pode ser trocada. Vale também para os plugins. Sem a chave, fica como antes.
+- Senhas continuam como PBKDF2-SHA256 (não há como recuperá-las), e o próprio hash agora
+  também fica cifrado.
+- **Exige `@std/payments` e `@std/qr` do toolchain** (`toolchain/`). As nativas 126-135 já
+  estão na `dev`.
+- `tests/test_financeiro.cryo` (7 casos), 3 casos novos em `test_persist.cryo`, e
+  `tests/sefaz_falsa.py` passa a rodar com o banco cifrado e a conferir os títulos.
+
 ### Novo — Nota Fiscal Eletrônica (v0.5.0)
 - **Módulo NF-e** (modelo 55, leiaute 4.00 com IBS/CBS): emite a partir do pedido ou
   avulsa, assina com o certificado A1, transmite, e guarda o XML autorizado. Cancelamento,

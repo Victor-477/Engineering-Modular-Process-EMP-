@@ -1,0 +1,143 @@
+// Contas a receber e a pagar com `test fn` — rodar com:
+//   python ../Burnout/cryoc.py test tests/test_financeiro.cryo --backend pyro
+
+import "apoio.cryo" as apoio;
+import "@std/payments.cryo"                      as pag;
+import "../src/nucleo/contrato.cryo"             as k;
+import "../src/nucleo/registro.cryo"             as reg;
+import "../src/nucleo/eventos.cryo"              as ev;
+import "../src/modulos/cadastros/cadastros.cryo" as cadastros;
+import "../src/modulos/roteiros/roteiros.cryo"   as roteiros;
+import "../src/modulos/producao/producao.cryo"   as producao;
+import "../src/modulos/estoque/estoque.cryo"     as estoque;
+import "../src/modulos/pedidos/pedidos.cryo"     as pedidos;
+import "../src/modulos/nfe/nfe.cryo"             as nfe;
+import "../src/modulos/nfe/texto.cryo"           as t;
+import "../src/modulos/financeiro/financeiro.cryo" as fin;
+
+const string DIR = "build/test_financeiro";
+bool _registrado = false;
+
+fn como(string perfil, string metodo, string caminho, string corpo) -> k::Resposta ={
+    string[] p = split(caminho, "?");
+    k::Resposta resp = reg::despachar(p[0], k::Requisicao { metodo: metodo, rota: "", query: len(p) > 1 ? p[1] : "",
+                                                            corpo: corpo, usuario: "teste", perfil: perfil });
+    reg::drenar_eventos(1000);
+    return resp;
+}
+fn post(string rota, string corpo) -> k::Resposta ={ return como("financeiro", "POST", "/api/financeiro" + rota, corpo); }
+fn get(string rota) -> string ={ return como("financeiro", "GET", "/api/financeiro" + rota, "").corpo; }
+
+// Data de hoje mais `n` dias, como o módulo a vê.
+fn dia(int n) -> string ={ return t::data_iso(now_ms() + n * 86400000, "-03:00"); }
+
+fn novo() ={
+    if (!is_dir("build")) { make_dir("build"); }
+    if (!is_dir(DIR)) { make_dir(DIR); }
+    apoio::limpar(DIR);
+    if (!_registrado) {
+        for (k::Modulo m in [cadastros::descritor(), roteiros::descritor(), producao::descritor(), estoque::descritor(), pedidos::descritor(), nfe::descritor(), fin::descritor()]) { reg::registrar(m); }
+        reg::iniciar_todos(DIR);
+        _registrado = true;
+    } else { reg::recarregar(DIR); }
+    como("admin", "POST", "/api/pedidos/clientes", "codigo=ACME&nome=Acme Ltda");
+}
+
+fn da_nfe(string tipo, string ambiente, string extra) ={
+    ev::publicar(tipo, "nfe", "nota=" + ambiente + "-1-7&numero=7&cliente=ACME&valor=100.00&ambiente=" + ambiente + extra);
+    reg::drenar_eventos(1000);
+}
+
+test fn dinheiro_como_se_escreve() ={
+    assert(fin::dinheiro("1.234,56") == 123456 && fin::dinheiro("1234,5") == 123450 && fin::dinheiro("R$ 0,07") == 7, "com vírgula");
+    assert(fin::dinheiro("1.234") == 123400 && fin::dinheiro("1.234.567") == 123456700, "ponto de milhar");
+    assert(fin::dinheiro("12.34") == 1234 && fin::dinheiro("12.5") == 1250 && fin::dinheiro("0") == 0, "ponto decimal");
+    for (string s in ["", "abc", "-5", "1,234", "1,2,3", "1.23,4", "12.3456", "1e5", "5,", "1234567890123"]) { assert(fin::dinheiro(s) == -1, "recusa " + s); }
+}
+
+test fn datas_de_parcela() ={
+    assert(fin::mais_meses("2026-01-31", 1) == "2026-02-28" && fin::mais_meses("2028-01-31", 1) == "2028-02-29", "fim de fevereiro");
+    assert(fin::mais_meses("2026-11-15", 2) == "2027-01-15" && fin::mais_meses("2026-05-31", 0) == "2026-05-31", "virada do ano");
+    assert(fin::dias_entre("2026-02-27", "2026-03-01") == 2 && fin::dias_entre("2028-03-01", "2028-02-28") == -2, "dias");
+}
+
+test fn da_nota_ao_titulo() ={
+    novo();
+    da_nfe("nfe.autorizada", "2", "&pagamento=15&parcelas=" + dia(30) + ":10000");
+    assert(get("/titulos") == "[]", "homologação não gera cobrança");
+    da_nfe("nfe.autorizada", "1", "&pagamento=90&parcelas=" + dia(0) + ":10000");
+    assert(get("/titulos") == "[]", "sem pagamento, sem título");
+    string parcelas = "&pagamento=15&parcelas=" + dia(30) + ":3333;" + dia(60) + ":3333;" + dia(90) + ":3334";
+    da_nfe("nfe.autorizada", "1", parcelas);
+    da_nfe("nfe.autorizada", "1", parcelas);
+    string l = get("/titulos");
+    assert(len(split(l, "\"id\":")) == 4, "três parcelas, uma vez só: " + l);
+    assert(contains(l, "\"nome\":\"Acme Ltda\"") && contains(l, "\"parcela\":3,\"parcelas\":3") && contains(l, "\"valor\":3334"), "cliente e centavos: " + l);
+    post("/baixar?id=1", "valor=33,33");
+    da_nfe("nfe.cancelada", "1", "");
+    l = get("/titulos");
+    assert(len(split(l, "\"status\":\"CANCELADO\"")) == 3 && contains(l, "acerte com o cliente"), "cancela as abertas, avisa da paga: " + l);
+    da_nfe("nfe.autorizada", "1", parcelas);
+    reg::recarregar(DIR);
+    assert(get("/titulos") == l, "está no banco");
+}
+
+test fn baixa_parcial_juros_estorno() ={
+    novo();
+    post("/config", "chave=%2B55 11 98765-4321&nome=Metalúrgica Teste&cidade=São Paulo&multa=2&juros=1");
+    k::Resposta r = post("/titulos", "tipo=receber&pessoa=acme&descricao=Serviço&valor=1.000,00&vencimento=" + dia(-15));
+    assert(r.status == 201, r.corpo);
+    assert(contains(get("/titulos"), "\"dias\":15,\"encargos\":2500,\"hoje\":102500"), "2% de multa e meio mês de juros: " + get("/titulos"));
+    assert(post("/baixar?id=1", "valor=1.025,00").status == 422, "sem dizer que é juros, sobra");
+    assert(post("/baixar?id=1", "valor=400&acrescimo=500").status == 422, "acréscimo maior que o pago");
+    assert(post("/baixar?id=1", "valor=0").status == 422 && post("/baixar?id=1", "valor=abc").status == 422, "sem valor");
+    assert(post("/baixar?id=1", "valor=10&data=" + dia(1)).status == 422, "data futura");
+    assert(post("/baixar?id=1", "valor=400,00&forma=dinheiro&data=" + dia(-1)).status == 200, "parcial");
+    r = post("/baixar?id=1", "valor=600,50&acrescimo=10,50&desconto=10,00&forma=pix");
+    assert(contains(r.corpo, "LIQUIDADO") && contains(r.corpo, "\"saldo\":0"), "quitou com acréscimo e desconto: " + r.corpo);
+    assert(post("/baixar?id=1", "valor=1").status == 409 && post("/cancelar?id=1", "motivo=x").status == 409, "liquidado não mexe");
+    assert(contains(get("/resumo"), "\"receber_aberto\":0"), "nada em aberto");
+    r = post("/estornar?id=1&baixa=1", "");
+    assert(contains(r.corpo, "ABERTO") && contains(r.corpo, "\"saldo\":60000"), "estorno reabre: " + r.corpo);
+    assert(post("/estornar?id=1&baixa=1", "").status == 409 && post("/estornar?id=1&baixa=9", "").status == 404, "uma vez só");
+    assert(post("/cancelar?id=1", "motivo=x").status == 409, "com baixa não cancela");
+    post("/estornar?id=1&baixa=0", "");
+    assert(post("/cancelar?id=1", "").status == 422 && post("/cancelar?id=1", "motivo=duplicado").status == 200, "cancela com motivo");
+}
+
+test fn cobranca_por_pix() ={
+    novo();
+    post("/titulos", "tipo=receber&pessoa=ACME&descricao=Peças&valor=300&parcelas=2&vencimento=" + dia(10));
+    assert(contains(como("financeiro", "GET", "/api/financeiro/pix?id=2", "").corpo, "chave Pix"), "sem chave não cobra");
+    assert(post("/config", "chave=123&nome=A&cidade=B").status == 422 && post("/config", "chave=a@b.com&nome=&cidade=B").status == 422, "config inválida");
+    assert(post("/config", "chave=11.222.333/0001-81&nome=Metalúrgica&cidade=Recife&multa=0&juros=0").status == 200, "cnpj");
+    string c = get("/pix?id=2");
+    string codigo = split(split(c, "\"codigo\":\"")[1], "\"")[0];
+    map<string,string> p = pag::pix_read(codigo);
+    assert(p["error"] == "" && p["key"] == "11222333000181" && p["amount_cents"] == "15000" && p["txid"] == "EMP00000002" && p["info"] == "Pecas 2/2", codigo);
+    assert(contains(c, "svg xmlns="), "com QR Code");
+}
+
+test fn boleto_a_pagar() ={
+    novo();
+    string linha = "00190.50095 40144.816069 06809.350314 3 37370000000100";
+    assert(post("/titulos", "tipo=pagar&nome=Energia&linha=" + replace(linha, "37370", "37371")).status == 422, "dígito errado");
+    k::Resposta r = post("/titulos", "tipo=pagar&nome=Fornecedor Aço&linha=" + linha);
+    assert(r.status == 201, r.corpo);
+    string l = get("/titulos?tipo=pagar");
+    assert(contains(l, "\"valor\":100,\"vencimento\":\"2032-08-21\"") && contains(l, linha), "valor e vencimento do boleto: " + l);
+    assert(post("/titulos", "tipo=pagar&nome=Outro&valor=1&vencimento=2030-01-01&linha=" + replace(linha, " ", "")).status == 409, "o mesmo boleto duas vezes");
+    assert(get("/titulos?tipo=receber") == "[]", "não é a receber");
+}
+
+test fn quem_ve_e_quem_mexe() ={
+    novo();
+    assert(como("operador", "GET", "/api/financeiro/titulos", "").status == 403, "operador não vê");
+    assert(como("diretoria", "GET", "/api/financeiro/resumo", "").status == 200, "diretoria vê");
+    assert(como("diretoria", "POST", "/api/financeiro/config", "chave=a@b.com&nome=A&cidade=B").status == 403, "mas não troca a chave Pix");
+    for (string c in ["tipo=doar&valor=1", "tipo=receber&pessoa=X&valor=1&vencimento=2030-01-01", "tipo=receber&pessoa=ACME&valor=1&vencimento=2030-02-30",
+                      "tipo=pagar&valor=1&vencimento=2030-01-01", "tipo=receber&pessoa=ACME&valor=0,02&parcelas=3&vencimento=2030-01-01"]) {
+        assert(post("/titulos", c).status == 422, c);
+    }
+    assert(get("/titulos") == "[]" && post("/baixar?id=abc", "valor=1").status == 404, "nada gravado");
+}

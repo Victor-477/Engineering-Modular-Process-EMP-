@@ -1,15 +1,17 @@
-# Alterações da linguagem que o EMP 0.5 precisa
+# Alterações da linguagem que o EMP 0.6 precisa
 
-Nativas novas da Pyro VM: `db_open`, `db_exec`, `db_query`, `db_close` (SQLite),
-`digest_b64`, `pfx_info`, `pfx_sign` (certificado A1), `http_request` (TLS mútuo) e `http_start`/`http_poll` (a mesma
-requisição em segundo plano).
+A branch `dev` de Burnout, Cryo e pyro já tem as nativas de banco, certificado e
+HTTP (126-135) que as versões 0.4 e 0.5 pediam. Falta só a biblioteca nova:
 
-Cada arquivo traz dois commits para a branch `dev` do repositório de mesmo nome
-(bases: Burnout b58bc67, Cryo 8027b93, pyro dd1633b):
+- `@std/payments`: código Pix (copia e cola), leitura de boleto, multa e juros;
+- `@std/qr`: QR Code em SVG ou texto.
 
-    git -C ..\Burnout am ..\EMP\toolchain\burnout.patch
+São Cryo puro: a VM não muda. Os commits estão na branch `claude/sqlite-e-certificado`
+de Cryo e Burnout, e aqui como patches para a `dev`
+(bases: Cryo 565fea6, Burnout 8fde885):
+
     git -C ..\Cryo    am ..\EMP\toolchain\cryo.patch
-    git -C ..\Pyro    am ..\EMP\toolchain\pyro.patch
+    git -C ..\Burnout am ..\EMP\toolchain\burnout.patch
 
-A primeira compilação baixa duas bibliotecas Go (modernc.org/sqlite e go-pkcs12).
-Esta pasta deixa de ser necessária quando a `dev` tiver esses commits.
+O do Burnout é documentação e um teste; o EMP compila sem ele. Esta pasta deixa de ser
+necessária quando a `dev` tiver esses commits.

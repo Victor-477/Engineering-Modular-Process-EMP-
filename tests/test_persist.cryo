@@ -92,3 +92,107 @@ test fn copia_abre_sozinha_e_trilha_pagina() ={
     db::abrir(DIR + "/copia.db");
     assert(_saldo("A") == "10" && len(db::auditoria(10, 0)) == 5, "a cópia tem tudo");
 }
+
+// ── cifra ─────────────────────────────────────────────────
+
+const string K1 = "00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff";
+const string K2 = "ff112233445566778899aabbccddeeff00112233445566778899aabbccddeeff";
+
+const string ASCII = " !\"#$%&'()*+,-./0123456789:;<=>?@ABCDEFGHIJKLMNOPQRSTUVWXYZ[\\]^_`abcdefghijklmnopqrstuvwxyz{|}~";
+
+// O texto aparece em algum arquivo do banco (com o WAL)?
+fn _a_vista(string texto) -> bool ={
+    for (string f in list_dir(DIR)) {
+        if (!starts_with(f, "emp.db")) { continue; }
+        string bruto = "";
+        for (int b in read_bytes(DIR + "/" + f)) { if (b >= 32 && b < 127) { bruto = bruto + ASCII[b - 32..b - 31]; } else { bruto = bruto + "."; } }
+        if (contains(bruto, texto)) { return true; }
+    }
+    return false;
+}
+
+fn _recusa(string chave, string antiga, string parte) -> bool ={
+    try { db::usar_chave(chave, antiga); db::abrir(ARQ); } catch (string e) { db::usar_chave("", ""); return contains(e, parte); }
+    db::usar_chave("", "");
+    return false;
+}
+
+test fn cifra_os_dados_que_ja_existiam() ={
+    _novo();
+    db::gravar(DIR + "/pedidos", "clientes", "FULANO", "{\"nome\":\"Fulano Aberto\"}");
+    db::auditar("fulano.login", "POST /x", "cpf=52998224725");
+    db::confirmar();
+    db::fechar();
+    assert(_a_vista("Fulano Aberto") && _a_vista("52998224725"), "aberto, o arquivo mostra tudo");
+    db::usar_chave(K1, "");
+    db::abrir(ARQ);
+    assert(db::cifrado() && db::cifrado_desde() > 0, "passou a cifrar");
+    db::gravar(DIR + "/pedidos", "clientes", "BELTRANO:1", "Beltrano Novo ção");
+    db::confirmar();
+    // Ainda com o banco aberto: vale também para o WAL.
+    for (string t in ["Fulano", "FULANO", "BELTRANO", "Beltrano", "52998224725", "fulano.login"]) { assert(!_a_vista(t), t + " não está à vista"); }
+    db::abrir(ARQ);
+    map<string,string> m = db::carregar(DIR + "/pedidos", "clientes");
+    assert(join(keys(m), ",") == "BELTRANO:1,FULANO" && m["FULANO"] == "{\"nome\":\"Fulano Aberto\"}", "lê tudo de volta");
+    assert(db::ler(DIR + "/pedidos", "clientes", "BELTRANO:1") == "Beltrano Novo ção", "um registro só");
+    map<string,string>[] t = db::auditoria(5, 0);
+    assert(t[0]["usuario"] == "fulano.login" && t[0]["detalhe"] == "cpf=52998224725", "trilha");
+    db::usar_chave("", "");
+    db::fechar();
+}
+
+test fn sem_a_chave_certa_nao_abre_e_a_chave_troca() ={
+    _novo();
+    db::usar_chave(K1, "");
+    db::abrir(ARQ);
+    db::salvar(DIR + "/estoque", "saldos", {"A": "1", "B": "2"});
+    db::auditar("ana", "acao", "x");
+    db::confirmar();
+    db::fechar();
+    assert(_recusa("", "", "defina ERP_CHAVE"), "sem chave");
+    assert(_recusa(K2, "", "não é a chave"), "chave errada");
+    assert(_recusa(K2, K2, "não é a chave"), "antiga errada");
+    assert(_recusa("abc", "", "64 dígitos"), "chave malformada");
+    db::usar_chave(K2, K1);
+    db::abrir(ARQ);
+    assert(_saldo("A") == "1" && db::auditoria(1, 0)[0]["usuario"] == "ana", "trocou a chave");
+    db::fechar();
+    assert(_recusa(K1, "", "não é a chave"), "a antiga não abre mais");
+    db::usar_chave(K2, "");
+    db::abrir(ARQ);
+    assert(_saldo("B") == "2", "a nova abre sozinha");
+    db::usar_chave("", "");
+    db::fechar();
+}
+
+test fn cifrado_salva_so_o_que_mudou_e_acusa_adulteracao() ={
+    _novo();
+    db::usar_chave(K1, "");
+    db::abrir(ARQ);
+    db::usar_chave("", "");
+    map<string,string> m = {"A": "1", "B": "2", "C": "3"};
+    db::salvar(DIR + "/estoque", "saldos", m);
+    db::confirmar();
+    db::salvar(DIR + "/estoque", "saldos", m);
+    remove(m, "A");
+    m["B"] = "9";
+    db::salvar(DIR + "/estoque", "saldos", m);
+    db::apagar(DIR + "/estoque", "saldos", "C");
+    assert(json_encode(db::carregar(DIR + "/estoque", "saldos")) == "{\"B\":\"9\"}", "igual ao mapa");
+    db::gravar(DIR + "/sistema", "usuarios", "ana", "hash da ana");
+    db::gravar(DIR + "/sistema", "usuarios", "admin", "hash do admin");
+    db::confirmar();
+    db::copiar(DIR + "/copia.db");
+    db::fechar();
+    // Alguém com acesso ao arquivo troca o registro do admin pelo da ana.
+    int h = db_open(DIR + "/copia.db");
+    db_exec(h, "UPDATE registros SET valor=(SELECT max(valor) FROM registros WHERE modulo='sistema') WHERE modulo='sistema'", []);
+    db_close(h);
+    db::usar_chave(K1, "");
+    db::abrir(DIR + "/copia.db");
+    db::usar_chave("", "");
+    bool acusou = false;
+    try { db::carregar(DIR + "/sistema", "usuarios"); } catch (string e) { acusou = contains(e, "alterado por fora"); }
+    assert(acusou, "valor trocado de lugar não abre");
+    db::fechar();
+}

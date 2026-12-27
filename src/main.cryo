@@ -19,6 +19,10 @@
 //    ERP_TOKENS     ("")          tokens de integração: "token:usuario:perfil,..."
 //                                 ou "sha256:<hash>:usuario:perfil,..."
 //    ERP_SESSAO_HORAS (12)        validade da sessão sem uso
+//    ERP_CHAVE      ("")          64 hex: cifra tudo o que vai para o banco
+//    ERP_CHAVE_ARQUIVO ("")       ou o arquivo que contém a chave
+//    ERP_CHAVE_ANTIGA  ("")       só na subida em que se troca a chave
+//  emp --gerar-chave              escreve uma chave nova e sai
 //  Sem ERP_TOKENS e sem usuários cadastrados: modo dev, tudo liberado.
 //
 //  Build Windows (executável único, sem Python nem Go em runtime): pela
@@ -38,7 +42,7 @@ import "nucleo/painel.cryo"    as painel;
 import "nucleo/terminal.cryo"  as terminal;
 import "modulos/catalogo.cryo" as catalogo;
 
-const string VERSAO = "0.5.0";
+const string VERSAO = "0.6.0";
 
 fn cfg(string nome, string padrao) -> string ={
     string v = env(nome);
@@ -77,6 +81,7 @@ fn sistema(string path, k::Requisicao r, string token) -> k::Resposta ={
     }
     if (path == "/api/sistema/saude") {
         return k::ok("{\"status\":\"ok\",\"versao\":" + json_encode(VERSAO)
+            + ",\"cifrado\":" + to_string(db::cifrado())
             + ",\"modulos\":" + to_string(reg::total())
             + ",\"eventos_publicados\":" + to_string(ev::total_publicados()) + "}");
     }
@@ -170,47 +175,89 @@ fn processar(map<string,string> req) -> k::Resposta ={
 
 // ── inicialização ─────────────────────────────────────────
 
-int porta = parse_int(cfg("ERP_PORTA", "8080")) ?? 8080;
-string dir_plugins = cfg("ERP_PLUGINS", "plugins");
-
-if (!is_dir(dir_dados)) { make_dir(dir_dados); }
-db::abrir(dir_dados + "/emp.db");
-usuarios::abrir(dir_dados + "/sistema", parse_int(cfg("ERP_SESSAO_HORAS", "12")) ?? 12);
-int n_tokens = seg::configurar(env("ERP_TOKENS"));
-
-print("EMP " + VERSAO);
-for (k::Modulo m in catalogo::todos()) {
-    string falha = reg::registrar(m);
-    if (len(falha) > 0) { print("  [recusado] " + falha); }
-}
-for (k::Modulo m in plugins::descobrir(dir_plugins)) {
-    string falha = reg::registrar(m);
-    if (len(falha) > 0) { print("  [plugin recusado] " + falha); }
-}
-int ativos = reg::iniciar_todos(dir_dados);
-// Entrega já o que os módulos publicaram ao iniciar (ex.: manutenção
-// reanuncia paradas abertas), antes da primeira requisição.
-reg::drenar_eventos(1000);
-db::confirmar();
-print("  módulos ativos: " + to_string(ativos) + " de " + to_string(reg::total()));
-if (seg::modo_aberto()) {
-    print("  ATENÇÃO: nenhum usuário nem ERP_TOKENS — modo desenvolvimento, sem autenticação");
-    print("  para exigir login, crie o primeiro admin em /#usuarios");
-} else {
-    print("  usuários: " + to_string(usuarios::total()) + ", tokens de integração: " + to_string(n_tokens));
+fn _com(string dir, string fim) -> string[] ={
+    string[] l = [];
+    if (is_dir(dir)) {
+        for (string f in list_dir(dir)) { if (ends_with(f, fim)) { l = concat(l, [dir + "/" + f]); } }
+    }
+    return l;
 }
 
-if (!http_listen(porta)) {
-    print("não foi possível abrir a porta " + to_string(porta));
-} else {
-    // 127.0.0.1, não "localhost": o servidor nativo só escuta IPv4 e o
-    // Windows tenta ::1 primeiro — ~200 ms a mais por conexão (L-22).
-    print("  ouvindo em http://127.0.0.1:" + to_string(porta) + "  (painel em /, terminal em /terminal)");
-    while (true) {
-        map<string,string> req = http_accept();
-        if (len(req["method"]) > 0) {
-            k::Resposta resp = processar(req);
-            http_respond(resp.status, resp.tipo, resp.corpo);
+// O que ficou aberto na pasta de dados de antes da cifra. O EMP avisa, mas
+// não apaga: pode ser a única cópia de alguém.
+fn sobras() -> string[] ={
+    string[] l = _com(dir_dados + "/auditoria", ".log");
+    for (string d in list_dir(dir_dados)) { l = concat(l, _com(dir_dados + "/" + d, ".json")); }
+    for (string f in _com(dir_dados + "/backup", ".db")) {
+        int quando = parse_int(replace(replace(f, dir_dados + "/backup/emp-", ""), ".db", "")) ?? 0;
+        if (quando < db::cifrado_desde()) { l = concat(l, [f]); }
+    }
+    return l;
+}
+
+fn avisar_cifra() ={
+    if (!db::cifrado()) {
+        print("  ATENÇÃO: dados pessoais gravados sem cifra — veja ERP_CHAVE no README");
+        return;
+    }
+    print("  dados cifrados (AES-256-GCM)");
+    string[] l = sobras();
+    if (len(l) == 0) { return; }
+    print("  ATENÇÃO: " + to_string(len(l)) + " arquivo(s) de antes da cifra continuam legíveis; guarde em lugar seguro ou apague:");
+    for (string f in l) { print("    " + f); }
+}
+
+fn servir() ={
+    int porta = parse_int(cfg("ERP_PORTA", "8080")) ?? 8080;
+    string dir_plugins = cfg("ERP_PLUGINS", "plugins");
+
+    if (!is_dir(dir_dados)) { make_dir(dir_dados); }
+    db::chave_do_ambiente();
+    db::abrir(dir_dados + "/emp.db");
+    usuarios::abrir(dir_dados + "/sistema", parse_int(cfg("ERP_SESSAO_HORAS", "12")) ?? 12);
+    int n_tokens = seg::configurar(env("ERP_TOKENS"));
+
+    print("EMP " + VERSAO);
+    for (k::Modulo m in catalogo::todos()) {
+        string falha = reg::registrar(m);
+        if (len(falha) > 0) { print("  [recusado] " + falha); }
+    }
+    for (k::Modulo m in plugins::descobrir(dir_plugins)) {
+        string falha = reg::registrar(m);
+        if (len(falha) > 0) { print("  [plugin recusado] " + falha); }
+    }
+    int ativos = reg::iniciar_todos(dir_dados);
+    // Entrega já o que os módulos publicaram ao iniciar (ex.: manutenção
+    // reanuncia paradas abertas), antes da primeira requisição.
+    reg::drenar_eventos(1000);
+    db::confirmar();
+    print("  módulos ativos: " + to_string(ativos) + " de " + to_string(reg::total()));
+    avisar_cifra();
+    if (seg::modo_aberto()) {
+        print("  ATENÇÃO: nenhum usuário nem ERP_TOKENS — modo desenvolvimento, sem autenticação");
+        print("  para exigir login, crie o primeiro admin em /#usuarios");
+    } else {
+        print("  usuários: " + to_string(usuarios::total()) + ", tokens de integração: " + to_string(n_tokens));
+    }
+
+    if (!http_listen(porta)) {
+        print("não foi possível abrir a porta " + to_string(porta));
+    } else {
+        // 127.0.0.1, não "localhost": o servidor nativo só escuta IPv4 e o
+        // Windows tenta ::1 primeiro — ~200 ms a mais por conexão (L-22).
+        print("  ouvindo em http://127.0.0.1:" + to_string(porta) + "  (painel em /, terminal em /terminal)");
+        while (true) {
+            map<string,string> req = http_accept();
+            if (len(req["method"]) > 0) {
+                k::Resposta resp = processar(req);
+                http_respond(resp.status, resp.tipo, resp.corpo);
+            }
         }
     }
+}
+
+if (index_of(args(), "--gerar-chave") >= 0) {
+    print(random_token(32));
+} else {
+    servir();
 }

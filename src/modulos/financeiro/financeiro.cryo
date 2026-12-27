@@ -1,0 +1,484 @@
+// ============================================================
+//  financeiro.cryo — contas a receber e a pagar
+//
+//  Um título é uma parcela: tem valor, vencimento e baixas. Vem de três
+//  lugares: da NF-e autorizada (uma por duplicata), digitado, ou de um
+//  boleto a pagar, cuja linha digitável traz valor e vencimento.
+//
+//    ABERTO --baixas somam o valor--> LIQUIDADO --estornar--> ABERTO
+//       `----cancelar (sem baixas)--> CANCELADO
+//
+//  Cobrança por Pix: código "copia e cola" estático, com a chave da
+//  empresa, o valor do dia (com multa e juros) e o número do título no
+//  txid. O dinheiro vai direto para a conta. O EMP não fala com o banco:
+//  quem confere o extrato dá a baixa. Emitir boleto próprio depende de
+//  convênio e registro no banco e também não é feito aqui.
+//
+//  Dinheiro em centavos, sempre inteiro. Datas AAAA-MM-DD, no fuso do
+//  emitente. Percentuais em centésimos: 2% = 200.
+//
+//  Rotas (prefixo /api/financeiro):
+//    GET  /titulos[?tipo=receber|pagar][&todos=1]  abertos e os encerrados há até 90 dias
+//    GET  /resumo
+//    GET  /pix?id=N                 código, QR Code em SVG e valor de hoje
+//    GET  /boleto?linha=            confere e lê uma linha digitável
+//    GET  /config
+//    POST /titulos                  tipo=&pessoa=&descricao=&valor=&vencimento=[&parcelas=][&linha=]
+//    POST /baixar?id=N              valor=&data=&forma=[&acrescimo=][&desconto=]
+//    POST /estornar?id=N&baixa=I    desfaz uma baixa (ela continua no histórico)
+//    POST /cancelar?id=N            motivo=
+//    POST /config                   chave=&nome=&cidade=&multa=&juros=
+//
+//  Eventos publicados: titulo.criado, titulo.baixado, titulo.liquidado,
+//  titulo.estornado, titulo.cancelado. Assinados: nfe.autorizada, nfe.cancelada.
+// ============================================================
+
+import "@std/payments.cryo"          as pag;
+import "@std/validate.cryo"          as val;
+import "@std/qr.cryo"                as qr;
+import "../../nucleo/contrato.cryo"  as k;
+import "../../nucleo/persist.cryo"   as db;
+import "../../nucleo/form.cryo"      as form;
+import "../../nucleo/eventos.cryo"   as ev;
+import "../pedidos/pedidos.cryo"     as pedidos;
+import "../nfe/texto.cryo"           as t;
+import "../nfe/calculo.cryo"         as calc;
+import "../nfe/nfe.cryo"             as nfe;
+
+string[] LEITURA = ["admin", "financeiro", "diretoria", "fiscal", "comercial"];
+string[] FORMAS = ["PIX", "BOLETO", "TRANSFERENCIA", "DINHEIRO", "CARTAO", "CHEQUE", "OUTRA"];
+const int GUARDA_MS = 7776000000;       // 90 dias
+const int TETO = 100000000000;          // R$ 1 bilhão: acima disso é erro de digitação
+
+pub struct Baixa {
+    string data;
+    int valor;              // o que entrou ou saiu
+    int acrescimo;          // parte de `valor` que é multa e juros
+    int desconto;
+    string forma;
+    string usuario;
+    bool estornada;
+}
+
+pub struct Titulo {
+    int id;
+    string tipo;            // receber, pagar
+    string pessoa;          // código do cliente, ou "" se for só um nome
+    string nome;
+    string descricao;
+    string nota;            // id da NF-e que o gerou
+    int parcela;
+    int parcelas;
+    int valor;
+    string vencimento;
+    string boleto;          // código de barras, 44 dígitos
+    string status;
+    Baixa[] baixas;
+    string aviso;
+    int criado_em;
+    int encerrado_em;
+}
+
+struct Vista {
+    Titulo titulo;
+    int saldo;
+    int dias;               // de atraso; negativo = falta vencer
+    int encargos;
+    int hoje;               // saldo + encargos
+    string linha;
+}
+
+// ── regras puras ──────────────────────────────────────────
+
+fn _dias_do_mes(int ano, int mes) -> int ={
+    int[] d = [31, 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31];
+    if (mes == 2 && (ano % 4 == 0 && ano % 100 != 0 || ano % 400 == 0)) { return 29; }
+    return d[mes - 1];
+}
+
+// Mesmo dia `n` meses depois; 31 de janeiro + 1 vira 28 (ou 29) de fevereiro.
+pub fn mais_meses(string data, int n) -> string ={
+    int m = (parse_int(data[5..7]) ?? 1) - 1 + n;
+    int ano = (parse_int(data[0..4]) ?? 2000) + m / 12;
+    int mes = m % 12 + 1;
+    int dia = min(parse_int(data[8..10]) ?? 1, _dias_do_mes(ano, mes));
+    return to_string(ano) + "-" + t::dois(mes) + "-" + t::dois(dia);
+}
+
+fn _dia(string data) -> int ={
+    int ano = parse_int(data[0..4]) ?? 2000;
+    int mes = parse_int(data[5..7]) ?? 1;
+    int a = mes <= 2 ? ano - 1 : ano;
+    int m = mes <= 2 ? mes + 9 : mes - 3;
+    int era = a / 400;
+    int y = a - era * 400;
+    return era * 146097 + y * 365 + y / 4 - y / 100 + (153 * m + 2) / 5 + (parse_int(data[8..10]) ?? 1);
+}
+
+// Dias de `de` até `ate`.
+pub fn dias_entre(string de, string ate) -> int ={
+    return _dia(ate) - _dia(de);
+}
+
+pub fn saldo(Titulo x) -> int ={
+    int s = x.valor;
+    for (Baixa b in x.baixas) {
+        if (!b.estornada) { s = s - (b.valor - b.acrescimo + b.desconto); }
+    }
+    return s;
+}
+
+// Dinheiro como se escreve aqui, em centavos: "1.234,56", "1234,5", "1.234"
+// (mil duzentos e trinta e quatro), "12.34". -1 se não der para entender.
+pub fn dinheiro(string texto) -> int ={
+    string s = replace(replace(trim(texto), "R$", ""), " ", "");
+    string inteiro = s;
+    string dec = "";
+    string[] p = split(s, contains(s, ",") ? "," : ".");
+    if (len(p) == 2 && (contains(s, ",") || len(p[1]) != 3)) { inteiro = p[0]; dec = p[1]; if (len(dec) == 0) { return -1; } }
+    else if (contains(s, ",")) { return -1; }
+    string[] mil = split(inteiro, ".");
+    for (int i in 1..len(mil)) { if (len(mil[i]) != 3) { return -1; } }
+    inteiro = join(mil, "");
+    if (!t::so_digitos(inteiro) || len(inteiro) > 12 || len(dec) > 2 || (len(dec) > 0 && !t::so_digitos(dec))) { return -1; }
+    return (parse_int(inteiro) ?? 0) * 100 + (parse_int(pad_end(dec, 2, "0")) ?? 0);
+}
+
+// ── estado ────────────────────────────────────────────────
+
+string _dir = "";
+map<string,string> _titulos = {};       // id -> json(Titulo)
+map<string,string> _cfg = {};
+int _proximo = 1;
+
+fn _hoje() -> string ={
+    return t::data_iso(now_ms(), nfe::fuso());
+}
+
+fn _ler(string id) -> Titulo ={
+    return json_decode(_titulos[id]) as Titulo;
+}
+
+fn _gravar(Titulo x) ={
+    string id = to_string(x.id);
+    _titulos[id] = json_encode(x);
+    db::gravar(_dir, "titulos", id, _titulos[id]);
+}
+
+fn _publicar(string tipo, Titulo x, string extra) ={
+    ev::publicar(tipo, "financeiro", "titulo=" + to_string(x.id) + "&tipo=" + x.tipo + "&valor=" + t::reais(x.valor)
+        + "&vencimento=" + x.vencimento + "&nota=" + x.nota + extra);
+}
+
+fn _pct(string nome) -> int ={
+    return parse_int(form::campo_ou(_cfg, nome, "0")) ?? 0;
+}
+
+fn _vista(Titulo x) -> Vista ={
+    int s = x.status == "CANCELADO" ? 0 : saldo(x);
+    int d = dias_entre(x.vencimento, _hoje());
+    // Multa e juros da casa valem para o que se recebe, não para o que se deve.
+    int e = x.tipo == "receber" && x.status == "ABERTO" ? pag::late_charge(s, d, _pct("multa"), _pct("juros")) : 0;
+    return Vista { titulo: x, saldo: s, dias: d, encargos: e, hoje: s + e, linha: len(x.boleto) > 0 ? pag::boleto_line(x.boleto) : "" };
+}
+
+fn _novo(string tipo, string pessoa, string nome, string descricao, string nota, int parcela, int parcelas, int valor, string vencimento, string boleto) -> Titulo ={
+    Baixa[] nenhuma = [];
+    Titulo x = Titulo {
+        id: _proximo, tipo: tipo, pessoa: pessoa, nome: nome, descricao: descricao, nota: nota, parcela: parcela, parcelas: parcelas,
+        valor: valor, vencimento: vencimento, boleto: boleto, status: "ABERTO", baixas: nenhuma, aviso: "", criado_em: now_ms(), encerrado_em: 0
+    };
+    _proximo = _proximo + 1;
+    _gravar(x);
+    _publicar("titulo.criado", x, "");
+    return x;
+}
+
+fn iniciar(string dir) -> bool ={
+    _dir = dir;
+    _titulos = db::carregar(dir, "titulos");
+    _cfg = db::carregar(dir, "config");
+    _proximo = db::maior_id(_titulos) + 1;
+    return true;
+}
+
+// ── NF-e ──────────────────────────────────────────────────
+
+fn _da_nota(string nota) -> Titulo[] ={
+    Titulo[] l = [];
+    for (string id in keys(_titulos)) {
+        if (!contains(_titulos[id], "\"nota\":" + json_encode(nota))) { continue; }
+        l = concat(l, [_ler(id)]);
+    }
+    return l;
+}
+
+fn ao_evento(k::Evento e) -> bool ={
+    map<string,string> d = form::ler(e.dados);
+    string nota = form::campo(d, "nota");
+    // Homologação não vale nada: não vira dinheiro a receber.
+    if (form::campo(d, "ambiente") != "1") { return true; }
+    if (e.tipo == "nfe.autorizada") {
+        string parcelas = form::campo(d, "parcelas");
+        if (form::campo(d, "pagamento") == "90" || len(parcelas) == 0 || len(_da_nota(nota)) > 0) { return true; }
+        string cliente = form::campo(d, "cliente");
+        string[] ps = split(parcelas, ";");
+        for (int i in 0..len(ps)) {
+            string[] p = split(ps[i], ":");
+            _novo("receber", cliente, pedidos::nome_cliente(cliente), "NF-e " + form::campo(d, "numero"), nota, i + 1, len(ps), parse_int(p[1]) ?? 0, p[0], "");
+        }
+    }
+    if (e.tipo == "nfe.cancelada") {
+        for (Titulo x in _da_nota(nota)) {
+            if (x.status == "CANCELADO") { continue; }
+            if (saldo(x) == x.valor) {
+                x.status = "CANCELADO";
+                x.encerrado_em = now_ms();
+                x.aviso = "nota cancelada";
+                _gravar(x);
+                _publicar("titulo.cancelado", x, "");
+            } else {
+                x.aviso = "a nota foi cancelada depois do pagamento: acerte com o cliente";
+                _gravar(x);
+            }
+        }
+    }
+    return true;
+}
+
+// ── consultas ─────────────────────────────────────────────
+
+fn _lista(string tipo, bool todos) -> string ={
+    string[] l = [];
+    int corte = now_ms() - GUARDA_MS;
+    for (int i in 1.._proximo) {
+        if (!has(_titulos, to_string(i))) { continue; }
+        Titulo x = _ler(to_string(i));
+        if (len(tipo) > 0 && x.tipo != tipo) { continue; }
+        if (!todos && x.status != "ABERTO" && x.encerrado_em < corte) { continue; }
+        l = concat(l, [json_encode(_vista(x))]);
+    }
+    return "[" + join(l, ",") + "]";
+}
+
+fn _resumo() -> string ={
+    map<string,int> r = {};
+    for (string tipo in ["receber", "pagar"]) {
+        for (string c in ["aberto", "vencido", "semana", "mes", "titulos", "vencidos"]) { r[tipo + "_" + c] = 0; }
+    }
+    string mes = _hoje()[0..7];
+    for (string id in keys(_titulos)) {
+        Titulo x = _ler(id);
+        for (Baixa b in x.baixas) {
+            if (!b.estornada && b.data[0..7] == mes) { r[x.tipo + "_mes"] = r[x.tipo + "_mes"] + b.valor; }
+        }
+        if (x.status != "ABERTO") { continue; }
+        Vista v = _vista(x);
+        r[x.tipo + "_aberto"] = r[x.tipo + "_aberto"] + v.saldo;
+        r[x.tipo + "_titulos"] = r[x.tipo + "_titulos"] + 1;
+        if (v.dias > 0) {
+            r[x.tipo + "_vencido"] = r[x.tipo + "_vencido"] + v.hoje;
+            r[x.tipo + "_vencidos"] = r[x.tipo + "_vencidos"] + 1;
+        } else if (v.dias >= -7) { r[x.tipo + "_semana"] = r[x.tipo + "_semana"] + v.saldo; }
+    }
+    return json_encode(r);
+}
+
+fn _pix(Titulo x) -> k::Resposta ={
+    if (x.tipo != "receber" || x.status != "ABERTO") { return k::erro(409, "só se cobra título a receber em aberto"); }
+    if (len(form::campo(_cfg, "chave")) == 0) { return k::erro(409, "cadastre a chave Pix da empresa na aba Cobrança"); }
+    Vista v = _vista(x);
+    string txid = "EMP" + pad_start(to_string(x.id), 8, "0");
+    string info = x.descricao + (x.parcelas > 1 ? " " + to_string(x.parcela) + "/" + to_string(x.parcelas) : "");
+    string codigo = "";
+    try {
+        codigo = pag::pix_code(_cfg["chave"], _cfg["nome"], _cfg["cidade"], v.hoje, txid, info);
+    } catch (string e) { return k::erro(422, e); }
+    return k::ok("{\"id\":" + to_string(x.id) + ",\"codigo\":" + json_encode(codigo) + ",\"svg\":" + json_encode(qr::qr_svg(codigo, 260))
+        + ",\"valor\":" + to_string(v.hoje) + ",\"saldo\":" + to_string(v.saldo) + ",\"encargos\":" + to_string(v.encargos)
+        + ",\"txid\":" + json_encode(txid) + ",\"nome\":" + json_encode(x.nome) + ",\"descricao\":" + json_encode(info) + "}");
+}
+
+fn _config_json() -> string ={
+    return "{\"chave\":" + json_encode(form::campo(_cfg, "chave")) + ",\"nome\":" + json_encode(form::campo(_cfg, "nome"))
+        + ",\"cidade\":" + json_encode(form::campo(_cfg, "cidade")) + ",\"multa\":" + to_string(_pct("multa")) + ",\"juros\":" + to_string(_pct("juros"))
+        + ",\"hoje\":" + json_encode(_hoje()) + "}";
+}
+
+// ── alterações ────────────────────────────────────────────
+
+fn _dinheiro(map<string,string> f, string nome) -> int ={
+    return max(0, dinheiro(form::campo_ou(f, nome, "0")));
+}
+
+// Campo escrito que não se entende: valeria zero.
+fn _valor_ruim(map<string,string> f, string[] nomes) -> string ={
+    for (string n in nomes) {
+        if (dinheiro(form::campo_ou(f, n, "0")) < 0) { return n + " inválido: " + form::campo(f, n) + " (use 1.234,56)"; }
+    }
+    return "";
+}
+
+fn _boleto_repetido(string barras) -> int ={
+    for (string id in keys(_titulos)) {
+        if (!contains(_titulos[id], barras)) { continue; }
+        Titulo x = _ler(id);
+        if (x.boleto == barras && x.status != "CANCELADO") { return x.id; }
+    }
+    return 0;
+}
+
+fn _criar(k::Requisicao r) -> k::Resposta ={
+    map<string,string> f = form::ler(r.corpo);
+    string tipo = form::campo_ou(f, "tipo", "receber");
+    if (tipo != "receber" && tipo != "pagar") { return k::erro(422, "tipo deve ser receber ou pagar"); }
+    string ruim = _valor_ruim(f, ["valor"]);
+    if (len(ruim) > 0) { return k::erro(422, ruim); }
+    int valor = _dinheiro(f, "valor");
+    string venc = form::campo(f, "vencimento");
+    string barras = "";
+    if (len(form::campo(f, "linha")) > 0) {
+        if (tipo != "pagar") { return k::erro(422, "linha digitável é de conta a pagar"); }
+        map<string,string> b = pag::boleto_read(form::campo(f, "linha"), _hoje());
+        if (len(b["error"]) > 0) { return k::erro(422, "linha digitável não confere: falta um dígito ou há um errado"); }
+        barras = b["barcode"];
+        int outro = _boleto_repetido(barras);
+        if (outro > 0) { return k::erro(409, "este boleto já está no título " + to_string(outro)); }
+        if (valor == 0) { valor = parse_int(b["amount_cents"]) ?? 0; }
+        if (len(venc) == 0) { venc = b["due"]; }
+    }
+    if (valor <= 0 || valor > TETO) { return k::erro(422, "informe o valor"); }
+    if (!val::is_iso_date(venc) || venc < "2000" || venc > "2100") { return k::erro(422, "informe o vencimento"); }
+    string pessoa = upper(form::campo(f, "pessoa"));
+    string nome = form::campo(f, "nome");
+    if (tipo == "receber" && !pedidos::cliente_existe(pessoa)) { return k::erro(422, "cliente " + pessoa + " não cadastrado"); }
+    if (tipo == "receber") { nome = pedidos::nome_cliente(pessoa); } else { pessoa = ""; }
+    if (len(nome) == 0) { return k::erro(422, "informe para quem é o pagamento"); }
+    int n = form::inteiro(f, "parcelas", 1);
+    if (n < 1 || n > 120 || valor < n) { return k::erro(422, "parcelas: de 1 a 120"); }
+    if (n > 1 && len(barras) > 0) { return k::erro(422, "um boleto é uma parcela só"); }
+    int[] valores = calc::parcelas(valor, n);
+    string[] ids = [];
+    for (int i in 0..n) {
+        Titulo x = _novo(tipo, pessoa, t::limpo(nome, 80), t::limpo(form::campo(f, "descricao"), 120), "", i + 1, n, valores[i], mais_meses(venc, i), barras);
+        ids = concat(ids, [to_string(x.id)]);
+    }
+    return k::criado("{\"titulos\":[" + join(ids, ",") + "]}");
+}
+
+fn _baixar(Titulo x, k::Requisicao r) -> k::Resposta ={
+    if (x.status != "ABERTO") { return k::erro(409, "o título " + to_string(x.id) + " está " + x.status); }
+    map<string,string> f = form::ler(r.corpo);
+    string ruim = _valor_ruim(f, ["valor", "acrescimo", "desconto"]);
+    if (len(ruim) > 0) { return k::erro(422, ruim); }
+    Baixa b = Baixa {
+        data: form::campo_ou(f, "data", _hoje()), valor: _dinheiro(f, "valor"), acrescimo: _dinheiro(f, "acrescimo"),
+        desconto: _dinheiro(f, "desconto"), forma: upper(form::campo_ou(f, "forma", "PIX")), usuario: r.usuario, estornada: false
+    };
+    if (!val::is_iso_date(b.data) || b.data > _hoje() || b.data < "2000") { return k::erro(422, "data da baixa inválida ou no futuro"); }
+    if (index_of(FORMAS, b.forma) < 0) { return k::erro(422, "forma deve ser " + join(FORMAS, ", ")); }
+    if (b.valor > TETO || b.desconto > TETO || b.acrescimo > b.valor) { return k::erro(422, "a multa e os juros fazem parte do valor pago"); }
+    int abate = b.valor - b.acrescimo + b.desconto;
+    int falta = saldo(x);
+    if (abate <= 0) { return k::erro(422, "informe o valor pago"); }
+    if (abate > falta) {
+        return k::erro(422, "sobram R$ " + t::brl(t::reais(abate - falta)) + ": o saldo é R$ " + t::brl(t::reais(falta)) + "; o que passar é multa e juros");
+    }
+    x.baixas = concat(x.baixas, [b]);
+    bool quitou = abate == falta;
+    if (quitou) { x.status = "LIQUIDADO"; x.encerrado_em = now_ms(); }
+    _gravar(x);
+    _publicar("titulo.baixado", x, "&pago=" + t::reais(b.valor) + "&forma=" + b.forma);
+    if (quitou) { _publicar("titulo.liquidado", x, ""); }
+    return k::ok(json_encode(_vista(x)));
+}
+
+fn _estornar(Titulo x, k::Requisicao r) -> k::Resposta ={
+    int n = parse_int(k::param(r, "baixa")) ?? -1;
+    if (n < 0 || n >= len(x.baixas)) { return k::erro(404, "baixa inexistente"); }
+    Baixa[] bs = x.baixas;
+    Baixa b = bs[n];
+    if (b.estornada) { return k::erro(409, "esta baixa já foi estornada"); }
+    b.estornada = true;
+    bs[n] = b;
+    x.baixas = bs;
+    x.status = "ABERTO";
+    x.encerrado_em = 0;
+    _gravar(x);
+    _publicar("titulo.estornado", x, "&pago=" + t::reais(b.valor));
+    return k::ok(json_encode(_vista(x)));
+}
+
+fn _cancelar(Titulo x, k::Requisicao r) -> k::Resposta ={
+    if (x.status != "ABERTO") { return k::erro(409, "o título " + to_string(x.id) + " está " + x.status); }
+    if (saldo(x) != x.valor) { return k::erro(409, "o título já tem baixa: estorne antes de cancelar"); }
+    string motivo = t::limpo(form::campo(form::ler(r.corpo), "motivo"), 200);
+    if (len(motivo) == 0) { return k::erro(422, "diga o motivo do cancelamento"); }
+    x.status = "CANCELADO";
+    x.encerrado_em = now_ms();
+    x.aviso = motivo;
+    _gravar(x);
+    _publicar("titulo.cancelado", x, "");
+    return k::ok(json_encode(_vista(x)));
+}
+
+fn _salvar_config(k::Requisicao r) -> k::Resposta ={
+    map<string,string> f = form::ler(r.corpo);
+    string chave = pag::pix_key(form::campo(f, "chave"));
+    if (len(chave) == 0) { return k::erro(422, "chave Pix inválida: CPF, CNPJ, e-mail, telefone com +55 ou chave aleatória"); }
+    string ruim = _valor_ruim(f, ["multa", "juros"]);
+    if (len(ruim) > 0) { return k::erro(422, ruim); }
+    int multa = _dinheiro(f, "multa");
+    int juros = _dinheiro(f, "juros");
+    if (multa > 2000 || juros > 2000) { return k::erro(422, "multa e juros vão até 20%"); }
+    string nome = form::campo(f, "nome");
+    string cidade = form::campo(f, "cidade");
+    try { pag::pix_code(chave, nome, cidade, 0, "", ""); } catch (string e) { return k::erro(422, "informe o nome e a cidade de quem recebe"); }
+    map<string,string> novo = {"chave": chave, "nome": nome, "cidade": cidade, "multa": to_string(multa), "juros": to_string(juros)};
+    for (string c in keys(novo)) {
+        _cfg[c] = novo[c];
+        db::gravar(_dir, "config", c, novo[c]);
+    }
+    return k::ok(_config_json());
+}
+
+// ── rotas ─────────────────────────────────────────────────
+
+fn rotear(k::Requisicao r) -> k::Resposta ={
+    if (index_of(LEITURA, r.perfil) < 0) { return k::erro(403, "perfil '" + r.perfil + "' não vê o financeiro"); }
+    if (r.metodo == "GET") {
+        if (r.rota == "/titulos") { return k::ok(_lista(k::param(r, "tipo"), k::param(r, "todos") == "1")); }
+        if (r.rota == "/resumo")  { return k::ok(_resumo()); }
+        if (r.rota == "/config")  { return k::ok(_config_json()); }
+        if (r.rota == "/boleto")  { return k::ok(json_encode(pag::boleto_read(k::param(r, "linha"), _hoje()))); }
+    }
+    if (r.metodo == "POST" && r.rota == "/titulos") { return _criar(r); }
+    if (r.metodo == "POST" && r.rota == "/config")  { return _salvar_config(r); }
+    if (index_of(["/pix", "/baixar", "/estornar", "/cancelar"], r.rota) < 0) { return k::nao_encontrado(); }
+    string id = to_string(parse_int(k::param(r, "id")) ?? 0);
+    if (!has(_titulos, id)) { return k::erro(404, "título inexistente"); }
+    Titulo x = _ler(id);
+    if (r.rota == "/pix" && r.metodo == "GET") { return _pix(x); }
+    if (r.metodo == "POST") {
+        if (r.rota == "/baixar")   { return _baixar(x, r); }
+        if (r.rota == "/estornar") { return _estornar(x, r); }
+        if (r.rota == "/cancelar") { return _cancelar(x, r); }
+    }
+    return k::nao_encontrado();
+}
+
+pub fn descritor() -> k::Modulo ={
+    return k::Modulo {
+        id: "financeiro",
+        nome: "Financeiro (contas a receber e a pagar)",
+        versao: "1.0.0",
+        contrato: 1,
+        prefixo: "/api/financeiro",
+        depende: ["pedidos", "nfe"],
+        assina: ["nfe.autorizada", "nfe.cancelada"],
+        perfis_escrita: ["admin", "financeiro"],
+        iniciar: iniciar,
+        rotear: rotear,
+        ao_evento: ao_evento
+    };
+}

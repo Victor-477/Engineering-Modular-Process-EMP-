@@ -32,7 +32,7 @@ import "sefaz.cryo"                    as sefaz;
 import "danfe.cryo"                    as danfe;
 
 const int DIA_MS = 86400000;
-const string APLICATIVO = "EMP 0.5";
+const string APLICATIVO = "EMP 0.6";
 
 struct ProdutoFiscal {
     string codigo;
@@ -99,6 +99,9 @@ fn _fuso() -> string ={
     return t::fuso_da_uf(_cfg("uf"));
 }
 
+// Para os outros módulos: o dia vira no fuso do emitente.
+pub fn fuso() -> string ={ return _fuso(); }
+
 fn _ambiente() -> string ={
     return form::campo_ou(_emit, "ambiente", "2");
 }
@@ -117,9 +120,18 @@ fn _gravar_emit(string nome, string valor) ={
     db::gravar(_dir, "emitente", nome, valor);
 }
 
-fn _publicar(string tipo, Nota n) ={
+fn _publicar(string tipo, Nota n, string extra) ={
     ev::publicar(tipo, "nfe", "nota=" + n.id + "&chave=" + n.chave + "&numero=" + to_string(n.numero) + "&pedido=" + to_string(n.pedido)
-        + "&cliente=" + url_encode(n.cliente) + "&valor=" + t::reais(n.valor) + "&ambiente=" + n.ambiente);
+        + "&cliente=" + url_encode(n.cliente) + "&valor=" + t::reais(n.valor) + "&ambiente=" + n.ambiente + extra);
+}
+
+// "&pagamento=15&parcelas=2026-08-01:12345;..." do que foi autorizado. À
+// vista é uma parcela só, no dia da emissão.
+fn _cobranca(string xml, Nota n) -> string ={
+    string[] ps = [];
+    for (string d in t::pedacos(xml, "<dup>")) { ps = concat(ps, [t::valor(d, "dVenc") + ":" + replace(t::valor(d, "vDup"), ".", "")]); }
+    if (len(ps) == 0) { ps = [t::data_iso(n.emissao, _fuso()) + ":" + to_string(n.valor)]; }
+    return "&pagamento=" + t::valor(xml, "tPag") + "&parcelas=" + join(ps, ";");
 }
 
 fn _perfil_fiscal(k::Requisicao r) -> bool ={
@@ -603,12 +615,12 @@ fn _protocolo(Nota n, string prot) ={
         n.protocolo = t::valor(prot, "nProt");
         n.autorizada_em = now_ms();
         _anotar(n, "AUTORIZADA", c, motivo);
-        _publicar("nfe.autorizada", n);
+        _publicar("nfe.autorizada", n, _cobranca(xml, n));
         return;
     }
     if (c == "110" || c == "205" || c == "301" || c == "302" || c == "303") {
         _anotar(n, "DENEGADA", c, motivo);
-        _publicar("nfe.denegada", n);
+        _publicar("nfe.denegada", n, "");
         return;
     }
     if (c == "204") {       // já está lá: a resposta anterior se perdeu
@@ -617,13 +629,13 @@ fn _protocolo(Nota n, string prot) ={
         return;
     }
     _anotar(n, "REJEITADA", c, motivo);
-    _publicar("nfe.rejeitada", n);
+    _publicar("nfe.rejeitada", n, "");
 }
 
 fn _cancelada(Nota n, string evento, string retorno, string motivo) ={
     db::gravar(_dir, "xml", n.id + "-cancelamento", "<?xml version=\"1.0\" encoding=\"UTF-8\"?><procEventoNFe xmlns=\"http://www.portalfiscal.inf.br/nfe\" versao=\"1.00\">" + evento + retorno + "</procEventoNFe>");
     _anotar(n, "CANCELADA", t::valor(retorno, "cStat"), motivo);
-    _publicar("nfe.cancelada", n);
+    _publicar("nfe.cancelada", n, "");
 }
 
 fn _resposta_nota(string id, string servico, string xml) ={
@@ -675,7 +687,7 @@ fn _resposta_nota(string id, string servico, string xml) ={
         n.correcoes = n.correcoes + 1;
         db::gravar(_dir, "xml", id + "-correcao-" + to_string(n.correcoes), "<?xml version=\"1.0\" encoding=\"UTF-8\"?><procEventoNFe xmlns=\"http://www.portalfiscal.inf.br/nfe\" versao=\"1.00\">" + evento + ret + "</procEventoNFe>");
         _anotar(n, n.status, c, "carta de correção registrada");
-        _publicar("nfe.corrigida", n);
+        _publicar("nfe.corrigida", n, "");
         return;
     }
     if (c == "573" && servico == "cancelar") { _anotar(n, n.status, c, "cancelamento já registrado; confirmando"); _consultar(n); return; }

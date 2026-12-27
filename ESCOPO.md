@@ -48,6 +48,7 @@ Requisitos que orientaram a arquitetura:
 | **Coleta Automática & IoT** | interno | Contadores de pulsos de CLP, telemetria de sensores (temperatura/pressão), intertravamento de segurança com parada automática e apontamento automático de chão de fábrica | `coleta.pulso_registrado`, `coleta.alerta_critico`, `coleta.estado_alterado`, `maquina.parada` | `maquina.parada`, `maquina.liberada` |
 | **Arquivamento e Histórico** | interno | Expurgar/congelar OPs concluídas antigas em arquivo histórico permanente (`tblFinOrder`, `tblFinStep`) com retenção temporal, reversibilidade total para auditoria e garantia de alta performance operacional | `arquivamento.op_arquivada`, `arquivamento.lote_concluido`, `arquivamento.op_desarquivada` | `op.concluida` |
 | **NF-e** | interno | Emissão da NF-e 4.00 (modelo 55) por pedido ou avulsa, regras fiscais por operação/destino/NCM, assinatura A1, transmissão em segundo plano, cancelamento, carta de correção, inutilização e DANFE | `nfe.autorizada`, `nfe.rejeitada`, `nfe.denegada`, `nfe.cancelada`, `nfe.corrigida` | `*` (só para recolher respostas da SEFAZ) |
+| **Financeiro** | interno | Contas a receber e a pagar, cobrança por Pix (código e QR Code), leitura de boleto, baixa parcial, estorno, multa e juros; títulos criados a partir das duplicatas da NF-e autorizada em produção | — | `nfe.autorizada`, `nfe.cancelada` |
 | **Landing & Prompt** | servidor web (:8088) | Showcase interativo das 10 fases e console cognitivo com interpretação de linguagem natural para agentes LLM e operadores | — | — |
 | **Qualidade** | **plugin externo** (processo próprio) | Não conformidades (NC) manuais e automáticas (refugo acima do limite) | — | `producao.apontada` |
 | **Compras** | **plugin externo** (processo próprio) | Fornecedores, pedidos de compra, recebimento com entrada automática no estoque do EMP e reação a faltas | — | `estoque.falta`, `estoque.abaixo_minimo` |
@@ -245,11 +246,12 @@ Engineering-Modular-Process-EMP-/
 │   │   ├── eventos.cryo       fila de eventos e casamento de assinaturas
 │   │   ├── seguranca.cryo     quem é: sessão ou token de integração (RBAC)
 │   │   ├── usuarios.cryo      contas, senhas (PBKDF2) e sessões
-│   │   ├── persist.cryo       coleções no SQLite, transação e importação do JSON antigo
+│   │   ├── persist.cryo       coleções no SQLite, transação, cifra e importação do JSON antigo
 │   │   ├── form.cryo          leitura segura de form-urlencoded e números
 │   │   ├── plugins.cryo       descoberta de plugins, proxy HTTP, disjuntor
 │   │   ├── painel.cryo        painel web gerado em Cryo
-│   │   └── painel_nfe.cryo    a tela Nota fiscal
+│   │   ├── painel_nfe.cryo    a tela Nota fiscal
+│   │   └── painel_financeiro.cryo  a tela Financeiro
 │   └── modulos/
 │       ├── catalogo.cryo      ÚNICO arquivo editado para incluir módulo interno
 │       ├── cadastros/cadastros.cryo
@@ -276,7 +278,8 @@ Engineering-Modular-Process-EMP-/
 │       ├── nfe/sefaz.cryo           assinatura e web services
 │       ├── nfe/enderecos.cryo       endereços por autorizador e ambiente
 │       ├── nfe/danfe.cryo           DANFE em HTML, a partir do XML
-│       └── nfe/texto.cryo           XML, datas, dinheiro, CNPJ/CPF e chave
+│       ├── nfe/texto.cryo           XML, datas, dinheiro, CNPJ/CPF e chave
+│       └── financeiro/financeiro.cryo  títulos, baixas, Pix, boleto e resumo
 │   └── landing.cryo           servidor web da landing page e prompt do agente (:8088)
 ├── plugins/                   manifestos lidos em tempo de execução
 │   ├── qualidade.plugin
@@ -302,6 +305,7 @@ Engineering-Modular-Process-EMP-/
 │   ├── test_integracao.cryo   todos os módulos juntos, pelo barramento real
 │   ├── test_usuarios.cryo     login, bloqueio, sessão, senha provisória, último admin
 │   ├── test_nfe.cryo          contas, chave, texto, regras e recusas
+│   ├── test_financeiro.cryo   títulos, baixas, encargos, Pix, boleto e NF-e
 │   ├── sefaz_falsa.py         NF-e ponta a ponta contra SEFAZ de mentira (TLS mútuo, XSD)
 │   ├── test_landing_http.py   testes HTTP da landing page e console de prompt
 │   └── test_realtime_llm.py   testes cognitivos em tempo real do agente com ERP
@@ -369,12 +373,13 @@ C:\EMP\
 | Autorização | Leitura: autenticado. Escrita: perfil ∈ `perfis_escrita` do módulo | Granularidade por módulo, não por rota |
 | Modo dev | Sem usuários **e** sem `ERP_TOKENS` → tudo liberado como `dev:admin`, com aviso no console e na tela Usuários. Criar o primeiro admin encerra; esvaziar a tabela de usuários não reabre | Nunca usar em produção |
 | Auditoria | Todo login (aceito ou recusado) e toda escrita bem-sucedida: ms, usuário, método+rota, query | Tabela do banco, na mesma transação da operação; só admin lê (`GET /api/sistema/auditoria`) |
+| Dados em repouso | Com `ERP_CHAVE`: AES-256-GCM em cada registro e na auditoria, nome do registro trocado por HMAC, posição autenticada (trocar um registro de lugar é detectado) | Sem a chave o banco fica aberto. Ficam visíveis o nome dos módulos e coleções, a quantidade e o tamanho dos registros e, na auditoria, o horário e a rota chamada. A chave está na memória do processo |
 | Transporte | HTTP puro | Sem TLS no servidor nativo: usar proxy reverso HTTPS (L-04) |
 | Entrada | form-urlencoded validado; números validados por `form::eh_numero` | `json_decode` aborta a VM (L-05) — não usado em entrada externa |
 | Plugins | Só via HTTP local; manifesto chave=valor; prefixo obrigatório `/api/` | Plugin roda com os mesmos privilégios do usuário do serviço |
 | Sandbox | `PYRO_POLICY` (capabilities) disponível no runtime | A definir por instalação: `fs.read/fs.write=./dados`, `net=127.0.0.1` |
 
-Perfis previstos: `admin`, `pcp`, `operador`, `almoxarife`, `manutencao`, `qualidade`, `comercial`, `fiscal`, `diretoria`, `consulta`.
+Perfis previstos: `admin`, `pcp`, `operador`, `almoxarife`, `manutencao`, `qualidade`, `comercial`, `fiscal`, `financeiro`, `diretoria`, `consulta`.
 
 ## 8. Build e implantação no Windows
 
@@ -436,7 +441,7 @@ Legenda — **Verificado**: reproduzido durante a construção deste esqueleto.
 | ID | Lacuna | Evidência | Impacto no ERP | Contorno usado no esqueleto | Prioridade |
 |---|---|---|---|---|---|
 | **L-01** | ✅ *Corrigido em `Cryo` af8eb26 (otimizador e inliner) e `Burnout` 8cf4104 (testes pyro/go/node); reprodução original conferida no EMP. As funções-ponte `_chamar_*` do registro continuam válidas, só deixaram de ser obrigatórias.* Original: o otimizador AST **apaga** uma variável local do tipo função cujo único uso é uma chamada (`fn(T)->R h = m.f; h(x);`) — gera código que referencia `h` inexistente | Verificado (pyro e node; some com `--no-opt`). Causa: `_read_counts` em `Cryo/optimize.py` conta só `Identifier`, não o nome de um `Call` | Despacho dinâmico de módulos — o coração da arquitetura — quebra em silêncio. `pyro build` não tem `--no-opt` | Chamar sempre via **parâmetro** (`_chamar_rotear(f, r)`) | **Crítica** |
-| **L-02** | 🟡 *Implementado na branch `claude/sqlite-e-certificado` do toolchain: `db_open`, `db_exec`, `db_query` e `db_close` (SQLite embutido na VM Go, sem cgo). O EMP grava tudo por elas. Só existem na VM Go; o runtime C, go e node recusam na compilação.* Original: Sem banco de dados, índices, transações, travas de arquivo | Código (tabela de natives) | Regravação O(n) por escrita; saldo e histórico podem divergir se a 2ª gravação falhar; duas instâncias corrompem dados | JSON por coleção + `write_file_atomic` | **Crítica** para escala |
+| **L-02** | ✅ *Corrigido no toolchain (branch `dev`): `db_open`, `db_exec`, `db_query` e `db_close` (SQLite embutido na VM Go, sem cgo). O EMP grava tudo por elas. Só existem na VM Go; o runtime C, go e node recusam na compilação.* Original: Sem banco de dados, índices, transações, travas de arquivo | Código (tabela de natives) | Regravação O(n) por escrita; saldo e histórico podem divergir se a 2ª gravação falhar; duas instâncias corrompem dados | JSON por coleção + `write_file_atomic` | **Crítica** para escala |
 | **L-03** | ✅ *Contornado: a auditoria é uma tabela do banco, na mesma transação da operação.* Original: Sem *append* em arquivo | Código | Log/auditoria exige regravar tudo | Segmentos de até N linhas: o atual é regravado a cada linha, os fechados nunca mais mudam | Média |
 | **L-04** | 🟡 *Na `dev` da linguagem há `sha256`, `hmac_sha256`, `random_token`, `constant_time_eq` e `pbkdf2_sha256`, e o EMP passou a usá-los (usuários, senhas e sessões). Continuam: **servidor sem TLS** e `pbkdf2_sha256` ausente do runtime C, por isso o `emp.exe` sai por `cryoc bundle`.* Original: Sem hash (SHA-256/bcrypt), HMAC, aleatório criptográfico, comparação em tempo constante; servidor sem TLS | Código | Tokens/senhas em texto puro; sessão não assinável; tráfego em claro na rede da fábrica | Tokens fixos em variável de ambiente; proxy HTTPS externo | **Crítica** |
 | **L-05** | 🟡 *2026-10-28: `json_valid(s)` (Cryo, desaçucarado no parser como `parse_int`) diz se `json_decode(s)` é seguro, sem abortar, em todos os backends; conferido contra o `encoding/json` do Go (o motor mais estrito) com 400 documentos mutados: 0 aprovados que o Go recusa. Exemplo em `Cryo/examples/example_json_valid.cryo`. Continuam: `json_decode` ainda aborta se chamado sem a guarda; `as T` ainda não valida tipos; o decodificador do **runtime C** é permissivo (aceita JSON inválido e não trata `\u`, `\b`, `\f`) — diverge do Go, não corrigido porque não há compilador C nesta máquina para verificar.* 🟡 *`to_int`/`to_number` têm o mesmo defeito (abortam em texto inválido, sem captura); `parse_int`/`parse_number` (Cryo ad3c869) devolvem opcional e o EMP v0.2 passou a usá-los em toda entrada externa.* Original: `json_decode` em texto inválido **aborta a VM e o `try/catch` não captura**; `as T` **não valida** (campo ausente vira `null`, `"codigo":5` entra como int em campo `string`) | Verificado | Um POST malformado derrubaria o servidor inteiro; dados de tipo errado persistidos em silêncio | Entrada externa só em form-urlencoded; JSON só para dados que o próprio ERP gravou | **Crítica** |

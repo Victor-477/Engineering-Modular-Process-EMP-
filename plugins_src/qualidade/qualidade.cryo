@@ -102,6 +102,7 @@ string lim = env("QUALIDADE_LIMITE");
 if (form::eh_numero(lim)) { _limite = parse_number(lim) ?? 5.0; }
 if (!is_dir("dados")) { make_dir("dados"); }
 if (!is_dir(_dir)) { make_dir(_dir); }
+db::chave_do_ambiente();
 db::abrir(_dir + "/qualidade.db");
 _carregar();
 db::confirmar();

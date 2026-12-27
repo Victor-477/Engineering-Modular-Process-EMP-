@@ -270,7 +270,7 @@ pub fn cliente_existe(string codigo) -> bool ={
     return has(_clientes, codigo);
 }
 
-fn _nome_cliente(string codigo) -> string ={
+pub fn nome_cliente(string codigo) -> string ={
     if (!has(_clientes, codigo)) { return ""; }
     Cliente c = json_decode(_clientes[codigo]) as Cliente;
     return c.nome;
@@ -317,7 +317,7 @@ fn _vista(Pedido p) -> string ={
                                            saldo: livre, ops: it.ops }]);
     }
     return json_encode(PedidoVista {
-        id: p.id, cliente: p.cliente, nome_cliente: _nome_cliente(p.cliente), itens: itens,
+        id: p.id, cliente: p.cliente, nome_cliente: nome_cliente(p.cliente), itens: itens,
         status: p.status, criado_em: p.criado_em, entrega_prevista: p.entrega_prevista,
         atrasado: atrasado(p.status, p.entrega_prevista, now_ms()), ops: _todas_ops(p),
         expedido_em: p.expedido_em, observacao: p.observacao, motivo: p.motivo,
